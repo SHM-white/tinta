@@ -1,0 +1,27 @@
+name: Fork touch CI
+
+on:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  touch:
+    if: github.repository == 'SHM-white/tinta'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+        env:
+          CFLAGS: /MP
+          CXXFLAGS: /MP
+      - name: Build app and input harness
+        run: cmake --build build --config Release --parallel --target tinta input_tests
+      - name: Run input regressions
+        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error -R '^(touch_gestures|search_input_focus|input_shortcuts|editor_features|split_scrollbars|edit_preview_scroll_sync|live_editor|live_large_block|sheet_canvas|middle_click_scroll|find_bar)$'
