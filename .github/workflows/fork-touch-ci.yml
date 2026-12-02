@@ -1,6 +1,7 @@
 name: Fork touch CI
 
 on:
+  workflow_dispatch:
   push:
     branches: [master]
 
