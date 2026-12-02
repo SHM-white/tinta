@@ -1,8 +1,13 @@
+#include "ui_scale.h"
 #include "overlays.h"
 
 #include <algorithm>
 
 const std::vector<ContextMenuEntry>& contextMenuEntries(const App& app) {
+    static const std::vector<ContextMenuEntry> preview = {
+        {CTX_COPY, "ctx.copy", L"Ctrl+C", false},
+        {CTX_SELECT_ALL, "ctx.select_all", L"Ctrl+A", false},
+    };
     static const std::vector<ContextMenuEntry> document = {
         {CTX_COPY, "ctx.copy", L"Ctrl+C", false},
         {CTX_SELECT_ALL, "ctx.select_all", L"Ctrl+A", false},
@@ -10,8 +15,10 @@ const std::vector<ContextMenuEntry>& contextMenuEntries(const App& app) {
         {CTX_NEW, "ctx.new", L"", false},
         {CTX_PRINT, "ctx.print", L"Ctrl+P", false},
         {CTX_EXPORT, "ctx.export", L"", false},
+        {CTX_AS_SHEET, "ctx.as_sheet", L"", false},
         {CTX_EDIT, "ctx.edit", L"", false},
         {CTX_SEARCH, "ctx.search", L"", false},
+        {CTX_FOLD_ALL, "ctx.fold_all", L"", false},
         {CTX_TOC, "ctx.toc", L"", true},
         {CTX_BROWSE, "ctx.browse", L"", false},
         {CTX_COPY_PATH, "tab.menu.copy_path", L"", false},
@@ -32,13 +39,19 @@ const std::vector<ContextMenuEntry>& contextMenuEntries(const App& app) {
         {CTX_HELP, "ctx.help", L"", true},
         {CTX_EXIT, "ctx.exit", L"Alt+F4", false},
     };
-    return app.applicationMenu ? application : document;
+    static const std::vector<ContextMenuEntry> editingApplication = [] {
+        auto entries = application;
+        entries.insert(entries.begin() + 4, {CTX_END_EDIT, "ctx.end_edit", L"", true});
+        return entries;
+    }();
+    return app.applicationMenu ? (app.editMode ? editingApplication : application)
+                               : (app.editMode ? preview : document);
 }
 
-float contextMenuPadding(const App& app) { return dpi(app, 6.0f); }
-float contextMenuSeparatorHeight(const App& app) { return dpi(app, 9.0f); }
+float contextMenuPadding(const App& app) { return dpi(app, uiscale::menuPad); }
+float contextMenuSeparatorHeight(const App& app) { return dpi(app, uiscale::menuSeparator); }
 float contextMenuWidth(const App& app) {
-    return std::min(dpi(app, app.applicationMenu ? 260.0f : 210.0f), (float)app.width);
+    return std::min(dpi(app, app.applicationMenu ? 260.0f : 208.0f), (float)app.width);
 }
 
 // Keep every action reachable on short windows and at high display scaling.
@@ -48,7 +61,7 @@ float contextMenuItemHeight(const App& app) {
     for (const auto& entry : entries)
         if (entry.separatorAfter) gaps += contextMenuSeparatorHeight(app);
     float available = app.height - chromeTopHeight(app) - gaps;
-    return std::max(1.0f, std::min(dpi(app, 30.0f), available / (float)entries.size()));
+    return std::max(1.0f, std::min(dpi(app, uiscale::rowMenu), available / (float)entries.size()));
 }
 
 float contextMenuHeight(const App& app) {
@@ -78,11 +91,22 @@ bool contextMenuItemEnabled(const App& app, int item) {
             return !app.editMode && !app.currentFile.empty() &&
                    app.hasSelection && app.selAnchor != app.selFocus;
         case CTX_SAVE: return app.editMode;
+        case CTX_END_EDIT: return app.editMode;
         case CTX_SAVE_AS: return app.editMode || !app.currentFile.empty();
         case CTX_PRINT: case CTX_EXPORT: case CTX_EDIT:
         case CTX_SELECT_ALL: case CTX_SEARCH: case CTX_TOC:
             return document;
         case CTX_COPY_PATH: case CTX_REVEAL: return !app.currentFile.empty();
+        // A page read with headings that fold (#316)
+        case CTX_FOLD_ALL: return app.foldSections && !app.editMode && !app.foldArrows.empty();
+        // A Markdown document, read here, can become a sheet of its sections
+        case CTX_AS_SHEET: {
+            if (app.editMode || app.currentFile.empty()) return false;
+            std::string lower = app.currentFile;
+            for (char& c : lower) c = (char)tolower((unsigned char)c);
+            return lower.size() > 3 && (lower.compare(lower.size() - 3, 3, ".md") == 0 ||
+                                        (lower.size() > 9 && lower.compare(lower.size() - 9, 9, ".markdown") == 0));
+        }
         default: return item >= 0 && item < CTX_ITEM_COUNT;
     }
 }

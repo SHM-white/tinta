@@ -1,5 +1,9 @@
 #include "frontmatter_ui.h"
+#include "clipboard_keys.h"
 #include "editor.h"
+#include "annotations.h"
+#include "live_editor.h"
+#include "live_text.h"
 #include "document.h"
 #include "drafts.h"
 #include "signals.h"
@@ -16,8 +20,11 @@
 #include "i18n.h"
 #include "input.h"
 #include "sidepanels.h"
+#include "source_style.h"
 
 #include "export.h"
+#include "sheet_ui.h"
+#include "zotero.h"
 
 #include <filesystem>
 #include <fstream>
@@ -29,6 +36,19 @@
 #include <commdlg.h>
 
 #define TIMER_EDITOR_REPARSE 2
+
+// Keep counts, not DirectWrite layouts, for the previous source revision.
+// A key normally changes one line; the unchanged prefix and suffix keep
+// their counts even when inserting/deleting a newline moves their offsets.
+// Retaining the COM objects also prevents a released format's address
+// being reused and mistaken for the format that produced these counts.
+struct EditorRowMetrics {
+    std::wstring text;
+    std::vector<size_t> starts, rows;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> format;
+    Microsoft::WRL::ComPtr<IDWriteFontFallback> fallback;
+    float width = -1, charWidth = 0;
+};
 
 // Markdown assists (defined near the char handler)
 static void editorToggleInlineMark(App& app, HWND hwnd,
@@ -112,6 +132,8 @@ static IDWriteTextLayout* cachedEditorLineLayout(App& app, size_t lineStart, siz
         app.editorLineLayoutCache.erase(it);
     }
     IDWriteTextLayout* layout = createEditorLineLayout(app, lineStart, lineLen);
+    // Drawn lines in colour (#268); hit tests lay lines out plain, at the same widths
+    sourceHighlightLine(app, layout, lineStart, lineLen);
     app.editorLineLayoutCache[lineStart] = {
         layout, lineLen, ++app.editorLayoutUseClock};
 
@@ -206,16 +228,32 @@ static size_t editorNextCharEnd(const App& app, size_t pos) {
 
 static void rebuildEditorRowMetrics(App& app);
 
+// A letter the width of two in a monospaced face: Hangul, CJK, full-width forms
+static bool wideColumn(wchar_t c) {
+    return (c >= 0x1100 && c <= 0x115F) || (c >= 0x2E80 && c <= 0xA4CF) || (c >= 0xAC00 && c <= 0xD7A3) ||
+           (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFE30 && c <= 0xFE4F) || (c >= 0xFF00 && c <= 0xFF60) ||
+           (c >= 0xFFE0 && c <= 0xFFE6);
+}
+
 void rebuildLineStarts(App& app) {
     app.editorCaretUpstreamPos = std::wstring::npos;
+    ++app.editorTextRevision;
     app.clearEditorLineLayoutCache();
     app.editorLineStarts.clear();
     app.editorLineStarts.push_back(0);
+    size_t columns = 0;
+    app.editorWidestColumns = 0;
     for (size_t i = 0; i < app.editorText.size(); i++) {
-        if (app.editorText[i] == L'\n') {
+        const wchar_t c = app.editorText[i];
+        if (c == L'\n') {
             app.editorLineStarts.push_back(i + 1);
+            app.editorWidestColumns = std::max(app.editorWidestColumns, columns);
+            columns = 0;
+        } else {
+            columns += c == L'\t' ? 4 : wideColumn(c) ? 2 : 1;
         }
     }
+    app.editorWidestColumns = std::max(app.editorWidestColumns, columns);
     rebuildEditorRowMetrics(app);
 }
 
@@ -255,7 +293,10 @@ static void rebuildEditorRowMetrics(App& app) {
     app.editorRowStarts.clear();
     app.editorTotalRows = 0;
     app.editorRowMetricsWidth = -1.0f;
-    if (!editorWrapOn(app) || !app.editMode) return;
+    if (!editorWrapOn(app) || !app.editMode || editorLiveOn(app)) {
+        app.editorRowMetrics.reset();
+        return;
+    }
 
     float maxTextWidth = editorTextMaxWidth(app);
     app.editorRowMetricsWidth = maxTextWidth;
@@ -263,6 +304,24 @@ static void rebuildEditorRowMetrics(App& app) {
         : (app.editorTextFormat ? app.editorTextFormat->GetFontSize() * 0.6f : 10.0f);
 
     size_t lineCount = app.editorLineStarts.size();
+    if (!app.editorRowMetrics) app.editorRowMetrics = std::make_shared<EditorRowMetrics>();
+    EditorRowMetrics& previous = *app.editorRowMetrics;
+    const size_t oldCount = previous.starts.size();
+    size_t prefix = 0, suffix = 0;
+    if (previous.width == maxTextWidth && previous.charWidth == charWidth &&
+        previous.format.Get() == app.editorTextFormat && previous.fallback.Get() == app.fontFallback) {
+        auto sameLine = [&](size_t now, size_t old) {
+            const size_t start = previous.starts[old];
+            const size_t end = old + 1 < oldCount ? previous.starts[old + 1] - 1 : previous.text.size();
+            return std::wstring_view(app.editorText.data() + app.editorLineStarts[now], getLineLength(app, now)) ==
+                   std::wstring_view(previous.text.data() + start, end - start);
+        };
+        while (prefix < lineCount && prefix < oldCount && sameLine(prefix, prefix)) ++prefix;
+        while (suffix < lineCount - prefix && suffix < oldCount - prefix &&
+               sameLine(lineCount - suffix - 1, oldCount - suffix - 1)) ++suffix;
+    }
+    std::vector<size_t> rowCounts(lineCount, 1);
+    bool measured = true;
     app.editorRowStarts.reserve(lineCount + 1);
     app.editorRowStarts.push_back(0);
     for (size_t i = 0; i < lineCount; i++) {
@@ -271,20 +330,39 @@ static void rebuildEditorRowMetrics(App& app) {
         // full-width glyph advances (2x the ASCII cell) — skip the layout
         // for the common short line.
         size_t rows = 1;
-        if (lineLen > 0 && (float)lineLen * charWidth * 2.0f > maxTextWidth) {
+        if (i < prefix) {
+            rows = previous.rows[i];
+        } else if (i >= lineCount - suffix) {
+            rows = previous.rows[oldCount - (lineCount - i)];
+        } else if (lineLen > 0 && (float)lineLen * charWidth * 2.0f > maxTextWidth) {
             IDWriteTextLayout* layout =
                 createEditorLineLayout(app, app.editorLineStarts[i], lineLen);
             if (layout) {
                 DWRITE_TEXT_METRICS tm{};
                 if (SUCCEEDED(layout->GetMetrics(&tm)) && tm.lineCount > 0) {
                     rows = tm.lineCount;
+                } else {
+                    measured = false;
                 }
                 layout->Release();
+            } else {
+                measured = false;
             }
         }
+        rowCounts[i] = rows;
         app.editorRowStarts.push_back(app.editorRowStarts.back() + rows);
     }
     app.editorTotalRows = app.editorRowStarts.back();
+    previous.text = app.editorText;
+    previous.starts = app.editorLineStarts;
+    previous.rows = std::move(rowCounts);
+    previous.width = maxTextWidth;
+    previous.charWidth = charWidth;
+    previous.format = app.editorTextFormat;
+    previous.fallback = app.fontFallback;
+    // A failed layout's one-row fallback is only for this pass. Retry it
+    // next time rather than treating it as a successful cached measure.
+    if (!measured) app.editorRowMetrics.reset();
 }
 
 // Rebuild row metrics if the wrap width changed (resize, zoom, splitter,
@@ -323,9 +401,9 @@ size_t editorTopVisibleLine(App& app) {
 // The other way round from syncPreviewToEditor: the editor scrolls to the
 // source line at the preview's top, and the next sync keeps the preview
 // there. A drag on the preview's scrollbar moves both panes (#280), as the
-// wheel over the preview does.
+// wheel over the preview does. Live's page has no source beside it.
 void editorFollowPreview(App& app) {
-    if (!editorPreviewVisible(app) || app.editorReadingPreview || app.scrollAnchors.empty() ||
+    if (!editSplitPreview(app) || app.scrollAnchors.empty() ||
         app.editorLineByteOffsets.empty() || app.editorLineStarts.empty()) {
         return;
     }
@@ -382,10 +460,12 @@ void editorFollowPreview(App& app) {
 
 // The edit-mode preview follows the editor: the editor's top line maps
 // through the source-offset scroll anchors the layout records to a
-// preview scroll position (#77, #85). Called once per frame.
+// preview scroll position (#77, #85). Called once per frame. Live's page
+// scrolls on its own: following the source, whose height a visit to it
+// had measured, held the page still under the wheel and pulled it back
+// from the caret (#307)
 void syncPreviewToEditor(App& app) {
-    if (editorPreviewVisible(app) && !app.editorReadingPreview && !app.scrollAnchors.empty() &&
-        !app.editorLineByteOffsets.empty()) {
+    if (editSplitPreview(app) && !app.scrollAnchors.empty() && !app.editorLineByteOffsets.empty()) {
         // Find the editor's top visible line (row-aware in wrap mode)
         int topLine = (int)editorTopVisibleLine(app);
         topLine = std::max(0, std::min(topLine, (int)app.editorLineByteOffsets.size() - 1));
@@ -625,6 +705,36 @@ void editorReplaceRangeExternal(App& app, size_t start, size_t end,
     app.editorRowMetricsWidth = -1.0f;
 }
 
+static void scheduleReparse(App& app);
+
+void editorApplyLiveEdits(App& app, const std::vector<LiveText::Change>& changes, size_t caret, size_t anchor) {
+    if (!changes.empty()) {
+        const size_t before = app.editorCursorPos;
+        const LiveText::Change& first = changes.front();
+        if (changes.size() == 1 && !first.removed && first.inserted.size() == 1) {
+            app.editorText.insert(first.at, first.inserted);
+            pushUndo(app, App::EditAction::Insert, first.at, first.inserted, before, caret);
+        } else {
+            UndoGroupScope group(app);
+            for (const LiveText::Change& c : changes) {
+                size_t at = std::min(c.at, app.editorText.size());
+                size_t removed = std::min(c.removed, app.editorText.size() - at);
+                pushReplaceUndo(app, at, app.editorText.substr(at, removed), c.inserted, before, caret);
+                app.editorText.replace(at, removed, c.inserted);
+            }
+        }
+        app.editorExtraCarets.clear();
+        rebuildLineStarts(app);
+        scheduleReparse(app);
+    }
+    app.editorCursorPos = std::min(caret, app.editorText.size());
+    app.editorSelStart = std::min(anchor, app.editorText.size());
+    app.editorSelEnd = app.editorCursorPos;
+    app.editorHasSelection = app.editorSelStart != app.editorSelEnd;
+    app.editorCaretUpstreamPos = std::wstring::npos;
+    app.editorDesiredCol = -1;
+}
+
 // Pad a markdown table for insertion at pos: a table cannot interrupt a
 // paragraph, so a blank line must separate it on both sides (#181)
 static std::wstring padTableForInsert(const App& app,
@@ -665,6 +775,21 @@ static void editorUndo(App& app) {
     rebuildLineStarts(app);
     app.editorHasSelection = false;
     app.editorDesiredCol = -1;
+}
+
+static void editorRedo(App& app);
+
+static void editorEnsureCursorVisible(App& app);
+
+void editorRevealCaret(App& app) {
+    rebuildEditorRowMetrics(app);
+    editorEnsureCursorVisible(app);
+}
+
+void editorUndoRedo(App& app, bool redo) {
+    if (redo) editorRedo(app);
+    else editorUndo(app);
+    scheduleReparse(app);
 }
 
 static void editorRedo(App& app) {
@@ -739,13 +864,25 @@ static void editorUpdateSelEnd(App& app) {
 
 // --- Word boundary helpers ---
 
+// Letters, digits and marks of every alphabetic script, and _: a Turkish,
+// Greek or Cyrillic word is one word, as an English one is (#313). CJK,
+// kana and Hangul, from U+2E80, run on without spaces and keep a class of
+// their own below.
 static bool isEditorWordChar(wchar_t c) {
-    return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
-           (c >= L'0' && c <= L'9') || c == L'_';
+    if (c < 0x80) {
+        return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+               (c >= L'0' && c <= L'9') || c == L'_';
+    }
+    if (c >= 0x2E80) return false;
+    WORD kind = 0;
+    if (GetStringTypeW(CT_CTYPE1, &c, 1, &kind) && (kind & (C1_ALPHA | C1_DIGIT))) return true;
+    // An accent typed after its letter (e + U+0301) and a vowel sign belong to it
+    return GetStringTypeW(CT_CTYPE3, &c, 1, &kind) &&
+           (kind & (C3_ALPHA | C3_NONSPACING | C3_VOWELMARK));
 }
 
 // Character class for double-click selection: 0 = whitespace/ASCII
-// punctuation, 1 = ASCII word chars, 2 = CJK and any other non-ASCII text.
+// punctuation, 1 = word chars, 2 = CJK and any other non-ASCII text.
 // Double-click selects a contiguous run of the same class.
 static int editorCharClass(wchar_t c) {
     if (isEditorWordChar(c)) return 1;
@@ -779,6 +916,19 @@ static void editorWordAt(const App& app, size_t pos, size_t& start, size_t& end)
     if (cls == 0) return;
     while (start > 0 && editorCharClass(app.editorText[start - 1]) == cls) start--;
     while (end < app.editorText.size() && editorCharClass(app.editorText[end]) == cls) end++;
+}
+
+// What a double-click (unit 2) or a triple-click (unit 3) at pos takes:
+// the word as above, or the line with its newline
+static void editorUnitAt(const App& app, size_t pos, int unit, size_t& first, size_t& last) {
+    if (unit == 2) {
+        editorWordAt(app, pos, first, last);
+        return;
+    }
+    size_t line = getLineFromPos(app, pos);
+    first = app.editorLineStarts[line];
+    last = getLineEnd(app, line);
+    if (last < app.editorText.size()) last++;
 }
 
 // --- Extra carets (#251) ---
@@ -923,6 +1073,76 @@ static void editorEditAtCarets(App& app, const std::function<void(size_t)>& edit
         }
     }
     editorStoreCarets(app, std::move(carets), primary);
+}
+
+// Ctrl+Backspace and Ctrl+Delete take a word (#330): the spaces and ASCII
+// punctuation beside the caret, then the run a double click would select, a
+// word of letters or a run of Chinese apart. No further than the caret's own
+// line or the next caret; at a line's edge the line break alone. A selection
+// goes as Backspace takes it.
+static size_t editorDeleteWordStart(const App& app, size_t pos, size_t floor) {
+    while (pos > floor && editorCharClass(app.editorText[pos - 1]) == 0) --pos;
+    if (pos > floor) {
+        const int kind = editorCharClass(app.editorText[pos - 1]);
+        while (pos > floor && editorCharClass(app.editorText[pos - 1]) == kind) --pos;
+    }
+    return pos;
+}
+
+static size_t editorDeleteWordEnd(const App& app, size_t pos, size_t ceiling) {
+    while (pos < ceiling && editorCharClass(app.editorText[pos]) == 0) ++pos;
+    if (pos < ceiling) {
+        const int kind = editorCharClass(app.editorText[pos]);
+        while (pos < ceiling && editorCharClass(app.editorText[pos]) == kind) ++pos;
+    }
+    return pos;
+}
+
+static void editorDeleteWord(App& app, bool forward) {
+    std::vector<App::EditorCaret> carets;
+    if (!app.editorExtraCarets.empty()) {
+        // The carets as the round below meets them, in the document's order
+        editorStoreCarets(app, editorAllCarets(app), app.editorExtraCarets.size());
+        carets = editorAllCarets(app);
+        std::sort(carets.begin(), carets.end(), [](const App::EditorCaret& a, const App::EditorCaret& b) {
+            return caretStart(a) < caretStart(b);
+        });
+    }
+    editorEditAtCarets(app, [&](size_t rank) {
+        app.editorDesiredCol = -1;
+        if (app.editorHasSelection) {
+            editorDeleteSelection(app);
+            return;
+        }
+        const size_t at = app.editorCursorPos;
+        size_t from = at, to = at;
+        if (forward) {
+            if (at >= app.editorText.size()) return;
+            if (app.editorText[at] == L'\n') {
+                to = at + 1;
+            } else {
+                size_t ceiling = std::min(app.editorText.find(L'\n', at), app.editorText.size());
+                if (rank + 1 < carets.size()) ceiling = std::min(ceiling, caretStart(carets[rank + 1]));
+                to = editorDeleteWordEnd(app, at, ceiling);
+            }
+        } else {
+            if (at == 0) return;
+            if (app.editorText[at - 1] == L'\n') {
+                from = at - 1;
+            } else {
+                const size_t lineBreak = app.editorText.rfind(L'\n', at - 1);
+                size_t floor = lineBreak == std::wstring::npos ? 0 : lineBreak + 1;
+                if (rank > 0 && rank < carets.size()) floor = std::max(floor, caretEnd(carets[rank - 1]));
+                from = editorDeleteWordStart(app, at, floor);
+            }
+        }
+        if (from >= to) return;
+        const std::wstring deleted = app.editorText.substr(from, to - from);
+        app.editorText.erase(from, to - from);
+        app.editorCursorPos = from;
+        pushUndo(app, App::EditAction::Delete, from, deleted, at, from);
+        rebuildLineStarts(app);
+    });
 }
 
 // Moves every caret with a one-caret motion, then merges those that meet
@@ -1220,28 +1440,57 @@ static void editorEnsureCursorVisible(App& app) {
 void performEditorSearch(App& app) {
     app.editorSearchMatches.clear();
     app.editorSearchCurrentIndex = 0;
+    app.editorSearchRevision = app.editorTextRevision;
 
-    if (app.searchQuery.empty() || app.editorText.empty()) return;
+    const std::wstring& text = app.editorText;
+    const size_t length = app.searchQuery.size();
+    if (length == 0 || text.size() < length) return;
 
-    // Build lowercase versions for case-insensitive search
-    std::wstring textLower;
-    textLower.resize(app.editorText.size());
-    for (size_t i = 0; i < app.editorText.size(); i++) {
-        textLower[i] = towlower(app.editorText[i]);
-    }
-
-    std::wstring queryLower;
-    queryLower.resize(app.searchQuery.size());
-    for (size_t i = 0; i < app.searchQuery.size(); i++) {
-        queryLower[i] = towlower(app.searchQuery[i]);
-    }
+    // Letters match in either case. The text is folded a unit at a time as
+    // it is read, so a search does not copy the whole document first
+    const wchar_t* fold = caseFoldTable();
+    const std::wstring query = toLower(app.searchQuery);
+    const wchar_t* units = text.data();
+    const wchar_t first = query[0];
+    const size_t last = text.size() - length;
 
     app.editorSearchMatches.reserve(64);
 
-    size_t pos = 0;
-    while ((pos = textLower.find(queryLower, pos)) != std::wstring::npos) {
-        app.editorSearchMatches.push_back({pos, app.searchQuery.length()});
-        pos += app.searchQuery.length();
+    for (size_t pos = 0; pos <= last;) {
+        if (fold[units[pos]] != first) {
+            ++pos;
+            continue;
+        }
+        size_t same = 1;
+        while (same < length && fold[units[pos + same]] == query[same]) ++same;
+        if (same == length) {
+            app.editorSearchMatches.push_back({pos, length});
+            pos += length;
+        } else {
+            ++pos;
+        }
+    }
+}
+
+// The matches are places in the text as it was when it was searched. With
+// the bar open the text still changes: typed into, a button of the rail
+// pressed, a change taken from the disk. A match used then was a place past
+// the text's end, which ended the program, or other words, which were
+// replaced. So whatever uses the matches asks for this first: the text is
+// searched again when it has changed, and the match that was current stays
+// so, or the next one after where it was
+void editorSearchRefresh(App& app) {
+    if (app.editorSearchRevision == app.editorTextRevision) return;
+    size_t was = 0;
+    if (app.editorSearchCurrentIndex >= 0 && app.editorSearchCurrentIndex < (int)app.editorSearchMatches.size()) {
+        was = app.editorSearchMatches[app.editorSearchCurrentIndex].startPos;
+    }
+    performEditorSearch(app);
+    for (size_t i = 0; i < app.editorSearchMatches.size(); ++i) {
+        if (app.editorSearchMatches[i].startPos >= was) {
+            app.editorSearchCurrentIndex = (int)i;
+            break;
+        }
     }
 }
 
@@ -1251,6 +1500,7 @@ static void scheduleReparse(App& app);  // defined below with the debounce
 
 void editorReplaceCurrent(App& app, HWND hwnd) {
     if (!app.editMode || app.searchQuery.empty()) return;
+    editorSearchRefresh(app);
     if (app.editorSearchMatches.empty()) return;
     app.editorExtraCarets.clear();  // find and replace work at one caret
     int idx = app.editorSearchCurrentIndex;
@@ -1317,6 +1567,7 @@ void editorReplaceAll(App& app, HWND hwnd) {
 }
 
 void scrollEditorToMatch(App& app) {
+    editorSearchRefresh(app);
     if (app.editorSearchMatches.empty() || app.editorSearchCurrentIndex < 0 ||
         app.editorSearchCurrentIndex >= (int)app.editorSearchMatches.size()) return;
     app.editorExtraCarets.clear();
@@ -1388,7 +1639,7 @@ static void scheduleReparse(App& app) {
     }
     // No preview pane and no word count — nothing to keep in sync until
     // one of them is shown again
-    if (!app.editorShowPreview && !app.showWordCount) return;
+    if (!app.editorShowPreview && !app.showWordCount && !editorLiveOn(app)) return;
     // Debounce: coalesce rapid typing into one reparse per pause. WM_TIMER
     // calls editorReparse, which kills the timer. 300ms so brief pauses
     // mid-typing (common with IME input) don't trigger a full preview
@@ -1432,6 +1683,7 @@ void editorReparse(App& app, bool force) {
         app.root = result.root;
         app.parseTimeUs = result.parseTimeUs;
         app.layoutDirty = true;
+        liveTextParsed(app);
         InvalidateRect(app.hwnd, nullptr, FALSE);
     }
     if (app.showWordCount) editorRefreshDocCounts(app, result.success ? result.root : nullptr);
@@ -1465,11 +1717,32 @@ static void editHintSessionBegin(App& app) {
     editorReadingButtonIntro(app);
 }
 
+// A file's bytes as the editor holds them: without the byte order mark,
+// which writeEditorFile puts back, and with \r\n and a lone \r as \n
+static std::wstring editorTextOfFile(const std::string& content, bool& bom) {
+    bom = startsWithUtf8Bom(content);
+    const std::wstring raw = fromUtf8(content.substr(bom ? UTF8_BOM.size() : 0));
+    std::wstring text;
+    text.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); i++) {
+        if (raw[i] == L'\r') {
+            text += L'\n';
+            if (i + 1 < raw.size() && raw[i + 1] == L'\n') i++;
+        } else {
+            text += raw[i];
+        }
+    }
+    return text;
+}
+
 // intro = false when a parked edit buffer comes back on a tab switch: the
 // session goes on, it does not start over
 static void enterEditModeWithContent(App& app, const std::string& content,
                                      bool intro = true) {
+    ensureSecondaryFormats(app);
     app.editorReadingPreview = false;
+    app.editorRawDocument = isPlainTextDocumentPath(app.currentFile) || isMermaidDocumentPath(app.currentFile) ||
+                            isPlantUmlDocumentPath(app.currentFile);
     // The unified editor owns the whole layout: side panels close on
     // entry, pinned or not (#156) - the pin survives for the next open
     app.showToc = false;
@@ -1490,19 +1763,7 @@ static void enterEditModeWithContent(App& app, const std::string& content,
     // A byte order mark belongs to the file, not the text: nothing typed
     // can land ahead of it, and writeEditorFile puts it back. The walks
     // below still count its bytes, as the reading view's offsets do.
-    app.editorBom = startsWithUtf8Bom(content);
-    app.editorText = fromUtf8(content.substr(app.editorBom ? UTF8_BOM.size() : 0));
-    // Normalize \r\n to \n
-    std::wstring normalized;
-    normalized.reserve(app.editorText.size());
-    for (size_t i = 0; i < app.editorText.size(); i++) {
-        if (app.editorText[i] == L'\r') {
-            normalized += L'\n';
-            if (i + 1 < app.editorText.size() && app.editorText[i + 1] == L'\n') i++;
-        } else {
-            normalized += app.editorText[i];
-        }
-    }
+    std::wstring normalized = editorTextOfFile(content, app.editorBom);
     // Map the current reading position to a source line so the editor opens
     // where the user was, not at the top (#77). Anchors carry UTF-8 offsets
     // into the text the reading view parsed, which the viewer reads in text
@@ -1553,8 +1814,11 @@ static void enterEditModeWithContent(App& app, const std::string& content,
     app.editMode = true;
     app.escPressedOnce = false;
     app.confirmExitPending = false;
-    // The tool rail slides in fresh with every edit-mode entry
-    app.editRailAnim = 0.0f;
+    // The tool rail slides in when edit mode follows a frame without it.
+    // Opening, closing or switching tabs in the editor parks one buffer and
+    // enters edit mode again for the next: the rail stays where it is, as
+    // it slid in from nothing and was gone for a few frames (#317)
+    if (!app.editRailShown) app.editRailAnim = 0.0f;
     app.editRailHover = 0;
 
     // Resume at the reading position rather than the top (#77)
@@ -1628,6 +1892,8 @@ void restoreEditBuffer(App& app, const std::wstring& text, bool dirty,
 
 void enterEditMode(App& app) {
     if (app.editMode) { setEditorReadingPreview(app, false); return; }
+    // A sheet saves before its own text opens in the editor
+    if (sheetActive(app)) sheetLeave(app);
     if (app.currentFile.empty()) {
         if (app.startPageEmbeddedOpen) {
             // Learn documents have no backing file. Edit an untitled copy;
@@ -1664,6 +1930,45 @@ void enterEditMode(App& app) {
     enterEditModeWithContent(app, buf.str());
 }
 
+// The view Markdown files open in (#322). A file that is its own source
+// (plain text, a diagram), a sheet, and a file that is not there to be
+// read open as they always did; so does anything while the setting is
+// held, as a find result is, which opens to show its match on the page
+bool openModeApplies(const App& app) {
+    if (app.openMode != OPEN_LIVE && app.openMode != OPEN_SOURCE) return false;
+    if (app.openModeHeld || app.editMode || app.currentFile.empty()) return false;
+    const std::string& path = app.currentFile;
+    if (isSheetPath(path) || isPlainTextDocumentPath(path) || isMermaidDocumentPath(path) ||
+        isPlantUmlDocumentPath(path)) {
+        return false;
+    }
+    return GetFileAttributesW(toWide(path).c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+// The rail's pill is put where the file opens, then E's own way in: the
+// editor comes up in its view, with nothing to move once it is there
+void applyOpenMode(App& app) {
+    if (!openModeApplies(app)) return;
+    // The editor opens where the file was left, as E opens it at the place
+    // being read (#77). That place waits for a layout a file opening in
+    // the editor never shows: the page is laid out as far as it here, and
+    // E's own way from a place on the page to its line does the rest
+    if (app.pendingScrollRestore > 1.0f && app.renderTarget) {
+        app.scrollY = app.targetScrollY = app.pendingScrollRestore;
+        layoutDocumentViewportFirst(app);
+        const float most = std::max(0.0f, app.contentHeight - (float)app.height);
+        app.scrollY = app.targetScrollY = std::min(app.scrollY, most);
+        app.pendingScrollRestore = -1.0f;
+    }
+    const bool live = app.openMode == OPEN_LIVE;
+    if (app.editorLive != live) {
+        app.editorLive = live;
+        app.editorLiveAnim = live ? 1.0f : 0.0f;  // in its place, not on the way there
+        persistEditorMode(app);
+    }
+    enterEditMode(app);
+}
+
 void enterQuickNoteMode(App& app) {
     app.currentFile.clear();
     app.startPageEmbeddedOpen = false;  // the note replaces any Learn doc
@@ -1682,7 +1987,7 @@ void enterRecoveredDraft(App& app, HWND hwnd, const std::string& content,
         for (size_t i = 0; i < app.tabs.size(); i++) {
             const bool active = (int)i == app.activeTab;
             const std::string& path = active ? app.currentFile : app.tabs[i].path;
-            const bool dirty = active ? (app.editMode && app.editorDirty)
+            const bool dirty = active ? app.unsavedNow()
                                       : (app.tabs[i].editMode && app.tabs[i].editorDirty);
             if (dirty || _stricmp(path.c_str(), origPath.c_str()) != 0) continue;
             tabActivate(app, hwnd, (int)i);
@@ -1716,6 +2021,7 @@ void exitEditMode(App& app) {
         // timestamp opens a grace window so smashed Esc presses land on a
         // stable dialog instead of instantly cancelling it.
         app.confirmExitPending = true;
+        app.confirmExitExternal = false;
         app.confirmExitOpenedAt = std::chrono::steady_clock::now();
         InvalidateRect(app.hwnd, nullptr, FALSE);
         return;
@@ -1727,6 +2033,8 @@ void exitEditMode(App& app) {
     app.clearEditorLineLayoutCache();
     app.editorText.clear();
     app.editorLineStarts.clear();
+    app.editorRowMetrics.reset();
+    ++app.editorTextRevision;
     app.editorExtraCarets.clear();
     app.undoStack.clear();
     app.redoStack.clear();
@@ -1763,6 +2071,7 @@ void exitEditMode(App& app) {
         auto result = parseDocument(app.parser, buf.str(), app.currentFile);
         if (result.success) {
             app.sourceText = buf.str();
+            annotationsParseSource(app);  // the notes are where the saved text has them
             app.root = result.root;
             app.parseTimeUs = result.parseTimeUs;
         }
@@ -1801,16 +2110,24 @@ void setEditorReadingPreview(App& app, bool reading) {
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 
-// The pill names its shortcut, so it grows to fit its label: Read carries
-// Ctrl+Shift+E since Esc leaves edit mode again (#242). It never sits over
-// the text for good (#245): see editorReadingButtonShown.
+// The pill names its shortcut: Read carries Ctrl+Shift+E since Esc leaves
+// edit mode again (#242), and Ctrl+E in Live, where that reads (#308)
+std::wstring editorReadingButtonLabel(const App& app) {
+    std::wstring label = tr(app, app.editorReadingPreview ? "editor.resume" : "editor.read");
+    size_t at = label.find(L"Ctrl+Shift+E");
+    if (editorLiveOn(app) && at != std::wstring::npos) label.replace(at, 12, L"Ctrl+E");
+    return label;
+}
+
+// The pill grows to fit its label. It never sits over the text for good
+// (#245): see editorReadingButtonShown.
 D2D1_RECT_F editorReadingButtonRect(const App& app) {
     float width = dpi(app, 132);
     if (app.dwriteFactory && app.codeFormat) {
-        const wchar_t* label = tr(app, app.editorReadingPreview ? "editor.resume" : "editor.read");
+        const std::wstring label = editorReadingButtonLabel(app);
         Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
         DWRITE_TEXT_METRICS metrics{};
-        if (SUCCEEDED(app.dwriteFactory->CreateTextLayout(label, static_cast<UINT32>(wcslen(label)),
+        if (SUCCEEDED(app.dwriteFactory->CreateTextLayout(label.c_str(), static_cast<UINT32>(label.size()),
                 app.codeFormat, 4096.0f, 256.0f, layout.GetAddressOf()))) {
             useUiFontFallback(app, layout.Get());
             if (SUCCEEDED(layout->GetMetrics(&metrics)))
@@ -1885,9 +2202,9 @@ void renderEditorReadingButton(App& app) {
     D2D1_COLOR_F ink = app.theme.accent;
     ink.a *= alpha;
     app.brush->SetColor(ink);
-    auto label=tr(app,app.editorReadingPreview ? "editor.resume" : "editor.read");
+    const std::wstring label=editorReadingButtonLabel(app);
     Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
-    if (SUCCEEDED(app.dwriteFactory->CreateTextLayout(label,static_cast<UINT32>(wcslen(label)),app.codeFormat,r.right-r.left,r.bottom-r.top,layout.GetAddressOf()))) {
+    if (SUCCEEDED(app.dwriteFactory->CreateTextLayout(label.c_str(),static_cast<UINT32>(label.size()),app.codeFormat,r.right-r.left,r.bottom-r.top,layout.GetAddressOf()))) {
         useUiFontFallback(app, layout.Get());
         layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -1942,9 +2259,10 @@ void openFileDialog(App& app, HWND hwnd) {
     OPENFILENAMEW ofn = {};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd;
-    ofn.lpstrFilter = L"Documents (*.md;*.mmd;*.txt;*.json;*.yaml;...)\0"
-                      L"*.md;*.markdown;*.mmd;*.txt;*.json;*.yaml;*.yml;*.toml;"
+    ofn.lpstrFilter = L"Documents (*.md;*.mmd;*.smd;*.txt;*.json;*.yaml;...)\0"
+                      L"*.md;*.markdown;*.mmd;*.smd;*.canvas;*.txt;*.json;*.yaml;*.yml;*.toml;"
                       L"*.ini;*.csv;*.log;*.puml;*.plantuml\0"
+                      L"Sheets (*.smd;*.canvas)\0*.smd;*.canvas\0"
                       L"Markdown / Mermaid (*.md;*.markdown;*.mmd)\0"
                       L"*.md;*.markdown;*.mmd;*.puml;*.plantuml\0"
                       L"All files (*.*)\0*.*\0";
@@ -1963,7 +2281,7 @@ void openFileDialog(App& app, HWND hwnd) {
     tabOpenPath(app, hwnd, toUtf8(path));
     for (int i = 0; i < (int)app.tabs.size(); i++) {
         if (app.tabs[i].id == untitledId) {
-            tabCloseIndex(app, hwnd, i);
+            tabCloseIndex(app, hwnd, i, TabClose::Internal);
             break;
         }
     }
@@ -1971,6 +2289,8 @@ void openFileDialog(App& app, HWND hwnd) {
 }
 
 void renderQuickNoteEmptyState(App& app) {
+    app.quickNoteButtonRect = {};
+    app.quickNoteSheetRect = {};
     if (!quickNoteEmptyStateActive(app) || !app.editorShowPreview) return;
     IDWriteTextFormat* format = app.folderBrowserFormat;
     if (!format || !app.renderTarget || !app.brush || !app.dwriteFactory)
@@ -1980,108 +2300,161 @@ void renderQuickNoteEmptyState(App& app) {
     float paneW = documentViewportWidth(app);
     if (paneW < dpi(app, 180.0f)) return;  // pane too narrow to bother
 
-    const wchar_t* label = tr(app, "empty.open_button");
+    // Two buttons: Open a file with its Ctrl+O keycap, and New sheet
+    const wchar_t* labels[2] = { tr(app, "empty.open_button"),
+                                 tr(app, "start.new_sheet") };
     const wchar_t* chip = L"Ctrl+O";
 
-    IDWriteTextLayout* labelLayout = nullptr;
+    IDWriteTextLayout* labelLayouts[2] = {};
     IDWriteTextLayout* chipLayout = nullptr;
-    app.dwriteFactory->CreateTextLayout(label, (UINT32)wcslen(label), format,
-                                        2000.0f, 100.0f, &labelLayout);
+    for (int i = 0; i < 2; i++)
+        app.dwriteFactory->CreateTextLayout(labels[i], (UINT32)wcslen(labels[i]),
+                                            format, 2000.0f, 100.0f,
+                                            &labelLayouts[i]);
     app.dwriteFactory->CreateTextLayout(chip, (UINT32)wcslen(chip), format,
                                         2000.0f, 100.0f, &chipLayout);
-    if (!labelLayout || !chipLayout) {
-        if (labelLayout) labelLayout->Release();
+    if (!labelLayouts[0] || !labelLayouts[1] || !chipLayout) {
+        for (IDWriteTextLayout* layout : labelLayouts)
+            if (layout) layout->Release();
         if (chipLayout) chipLayout->Release();
         return;
     }
-    DWRITE_TEXT_METRICS lm{}, cm{};
-    labelLayout->GetMetrics(&lm);
+    DWRITE_TEXT_METRICS lm[2] = {}, cm{};
+    labelLayouts[0]->GetMetrics(&lm[0]);
+    labelLayouts[1]->GetMetrics(&lm[1]);
     chipLayout->GetMetrics(&cm);
 
-    // Button geometry: folder icon, label, and a Ctrl+O keycap chip
+    // Button geometry: an icon, the label, and for Open its keycap chip;
+    // side by side when the pane has room, else one over the other
     float iconW = dpi(app, 20.0f);
     float chipW = cm.width + dpi(app, 16.0f);
-    float btnW = dpi(app, 18.0f) + iconW + dpi(app, 10.0f) + lm.width +
-                 dpi(app, 12.0f) + chipW + dpi(app, 14.0f);
+    float widths[2] = {
+        dpi(app, 18.0f) + iconW + dpi(app, 10.0f) + lm[0].width +
+            dpi(app, 12.0f) + chipW + dpi(app, 14.0f),
+        dpi(app, 18.0f) + iconW + dpi(app, 10.0f) + lm[1].width +
+            dpi(app, 18.0f) };
     float btnH = dpi(app, 44.0f);
+    float gap = dpi(app, 10.0f);
     float chromeTop = chromeTopHeight(app);
     float cx = paneX + paneW * 0.5f;
     float cy = chromeTop + ((float)app.height - chromeTop) * 0.5f -
                dpi(app, 40.0f);
-    D2D1_RECT_F btn = D2D1::RectF(cx - btnW * 0.5f, cy - btnH * 0.5f,
-                                  cx + btnW * 0.5f, cy + btnH * 0.5f);
-    app.quickNoteButtonRect = btn;
+    D2D1_RECT_F rects[2];
+    if (widths[0] + gap + widths[1] <= paneW - dpi(app, 32.0f)) {
+        float left = cx - (widths[0] + gap + widths[1]) * 0.5f;
+        rects[0] = D2D1::RectF(left, cy - btnH * 0.5f, left + widths[0],
+                               cy + btnH * 0.5f);
+        rects[1] = D2D1::RectF(rects[0].right + gap, rects[0].top,
+                               rects[0].right + gap + widths[1],
+                               rects[0].bottom);
+    } else {
+        float w = std::max(widths[0], widths[1]);
+        rects[0] = D2D1::RectF(cx - w * 0.5f, cy - btnH - gap * 0.5f,
+                               cx + w * 0.5f, cy - gap * 0.5f);
+        rects[1] = D2D1::RectF(rects[0].left, cy + gap * 0.5f,
+                               rects[0].right, cy + btnH + gap * 0.5f);
+    }
+    app.quickNoteButtonRect = rects[0];
+    app.quickNoteSheetRect = rects[1];
 
-    // Raised card over the empty pane; a touch stronger under the cursor
-    D2D1_COLOR_F fill = app.theme.text;
-    fill.a = app.quickNoteButtonHover ? 0.10f : 0.06f;
-    app.brush->SetColor(fill);
-    app.renderTarget->FillRoundedRectangle(
-        D2D1::RoundedRect(btn, dpi(app, 8.0f), dpi(app, 8.0f)), app.brush);
-    D2D1_COLOR_F border = app.theme.text;
-    border.a = 0.12f;
-    app.brush->SetColor(border);
-    app.renderTarget->DrawRoundedRectangle(
-        D2D1::RoundedRect(btn, dpi(app, 8.0f), dpi(app, 8.0f)), app.brush,
-        1.0f);
+    bool hover[2] = { app.quickNoteButtonHover, app.quickNoteSheetHover };
+    for (int i = 0; i < 2; i++) {
+        const D2D1_RECT_F& btn = rects[i];
+        float my = (btn.top + btn.bottom) * 0.5f;
+        // Raised card over the empty pane; a touch stronger under the cursor
+        D2D1_COLOR_F fill = app.theme.text;
+        fill.a = hover[i] ? 0.10f : 0.06f;
+        app.brush->SetColor(fill);
+        app.renderTarget->FillRoundedRectangle(
+            D2D1::RoundedRect(btn, dpi(app, 8.0f), dpi(app, 8.0f)), app.brush);
+        D2D1_COLOR_F border = app.theme.text;
+        border.a = 0.12f;
+        app.brush->SetColor(border);
+        app.renderTarget->DrawRoundedRectangle(
+            D2D1::RoundedRect(btn, dpi(app, 8.0f), dpi(app, 8.0f)), app.brush,
+            1.0f);
 
-    // Folder icon: tab flap over a rounded body, in the accent color
-    float ix = btn.left + dpi(app, 18.0f);
-    float iy = cy - dpi(app, 7.5f);
-    app.brush->SetColor(app.theme.accent);
-    app.renderTarget->FillRoundedRectangle(
-        D2D1::RoundedRect(D2D1::RectF(ix, iy, ix + dpi(app, 9.0f),
-                                      iy + dpi(app, 6.0f)),
-                          dpi(app, 1.5f), dpi(app, 1.5f)),
-        app.brush);
-    app.renderTarget->FillRoundedRectangle(
-        D2D1::RoundedRect(D2D1::RectF(ix, iy + dpi(app, 2.5f), ix + iconW,
-                                      iy + dpi(app, 15.0f)),
-                          dpi(app, 2.0f), dpi(app, 2.0f)),
-        app.brush);
+        float ix = btn.left + dpi(app, 18.0f);
+        float iy = my - dpi(app, 7.5f);
+        app.brush->SetColor(app.theme.accent);
+        if (i == 0) {
+            // Folder icon: tab flap over a rounded body
+            app.renderTarget->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(ix, iy, ix + dpi(app, 9.0f),
+                                              iy + dpi(app, 6.0f)),
+                                  dpi(app, 1.5f), dpi(app, 1.5f)),
+                app.brush);
+            app.renderTarget->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(ix, iy + dpi(app, 2.5f),
+                                              ix + iconW, iy + dpi(app, 15.0f)),
+                                  dpi(app, 2.0f), dpi(app, 2.0f)),
+                app.brush);
+        } else {
+            // Sheet icon: four cards, as the start page lists a sheet
+            float card = dpi(app, 8.0f), cardGap = dpi(app, 3.0f);
+            for (int k = 0; k < 4; k++) {
+                float kx = ix + dpi(app, 0.5f) + (float)(k % 2) * (card + cardGap);
+                float ky = my - card - cardGap * 0.5f + (float)(k / 2) * (card + cardGap);
+                app.renderTarget->FillRoundedRectangle(
+                    D2D1::RoundedRect(D2D1::RectF(kx, ky, kx + card, ky + card),
+                                      dpi(app, 1.5f), dpi(app, 1.5f)),
+                    app.brush);
+            }
+        }
 
-    // Label
-    float labelX = ix + iconW + dpi(app, 10.0f);
-    app.brush->SetColor(app.theme.text);
-    app.renderTarget->DrawTextLayout(
-        D2D1::Point2F(labelX, cy - lm.height * 0.5f), labelLayout, app.brush);
+        // Label
+        float labelX = ix + iconW + dpi(app, 10.0f);
+        app.brush->SetColor(app.theme.text);
+        app.renderTarget->DrawTextLayout(
+            D2D1::Point2F(labelX, my - lm[i].height * 0.5f), labelLayouts[i],
+            app.brush);
+        if (i != 0) continue;
 
-    // Ctrl+O keycap chip
-    float chipX = labelX + lm.width + dpi(app, 12.0f);
-    float chipH = dpi(app, 22.0f);
-    D2D1_RECT_F chipRect = D2D1::RectF(chipX, cy - chipH * 0.5f,
-                                       chipX + chipW, cy + chipH * 0.5f);
-    D2D1_COLOR_F chipBg = app.theme.text;
-    chipBg.a = 0.08f;
-    app.brush->SetColor(chipBg);
-    app.renderTarget->FillRoundedRectangle(
-        D2D1::RoundedRect(chipRect, dpi(app, 4.0f), dpi(app, 4.0f)),
-        app.brush);
-    D2D1_COLOR_F chipText = app.theme.text;
-    chipText.a = 0.55f;
-    app.brush->SetColor(chipText);
-    app.renderTarget->DrawTextLayout(
-        D2D1::Point2F(chipX + dpi(app, 8.0f), cy - cm.height * 0.5f),
-        chipLayout, app.brush);
-    labelLayout->Release();
+        // Ctrl+O keycap chip
+        float chipX = labelX + lm[0].width + dpi(app, 12.0f);
+        float chipH = dpi(app, 22.0f);
+        D2D1_RECT_F chipRect = D2D1::RectF(chipX, my - chipH * 0.5f,
+                                           chipX + chipW, my + chipH * 0.5f);
+        D2D1_COLOR_F chipBg = app.theme.text;
+        chipBg.a = 0.08f;
+        app.brush->SetColor(chipBg);
+        app.renderTarget->FillRoundedRectangle(
+            D2D1::RoundedRect(chipRect, dpi(app, 4.0f), dpi(app, 4.0f)),
+            app.brush);
+        D2D1_COLOR_F chipText = app.theme.text;
+        chipText.a = 0.55f;
+        app.brush->SetColor(chipText);
+        app.renderTarget->DrawTextLayout(
+            D2D1::Point2F(chipX + dpi(app, 8.0f), my - cm.height * 0.5f),
+            chipLayout, app.brush);
+    }
+    labelLayouts[0]->Release();
+    labelLayouts[1]->Release();
     chipLayout->Release();
 
-    // Hint lines, centered under the button
+    // Hint lines, centered under the buttons, wrapping in a narrow pane.
+    // Live's page says how to begin on its own first line instead.
     const char* hintKeys[2] = { "empty.hint1", "empty.hint2" };
-    float hintY = btn.bottom + dpi(app, 18.0f);
+    float hintY = rects[1].bottom + dpi(app, 18.0f);
+    float hintW = paneW - dpi(app, 32.0f);
     for (const char* key : hintKeys) {
+        if (editorLiveOn(app)) break;
         const wchar_t* hint = tr(app, key);
         IDWriteTextLayout* layout = nullptr;
         app.dwriteFactory->CreateTextLayout(hint, (UINT32)wcslen(hint),
-                                            format, 2000.0f, 100.0f, &layout);
+                                            format, hintW, 1000.0f, &layout);
         if (layout) {
+            layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            DWRITE_TRIMMING noTrim = { DWRITE_TRIMMING_GRANULARITY_NONE, 0, 0 };
+            layout->SetTrimming(&noTrim, nullptr);
             DWRITE_TEXT_METRICS hm{};
             layout->GetMetrics(&hm);
             D2D1_COLOR_F muted = app.theme.text;
             muted.a = 0.5f;
             app.brush->SetColor(muted);
             app.renderTarget->DrawTextLayout(
-                D2D1::Point2F(cx - hm.width * 0.5f, hintY), layout,
+                D2D1::Point2F(cx - hintW * 0.5f, hintY), layout,
                 app.brush);
             hintY += hm.height + dpi(app, 4.0f);
             layout->Release();
@@ -2171,6 +2544,7 @@ static void writeEditorFile(App& app, HWND hwnd) {
         editorReparse(app);
 
         app.sourceText = utf8;
+        annotationsParseSource(app);
         if (app.keepDeletedTabs) app.tabs[app.activeTab].viewerSource = app.sourceText;
 
         // Show "Saved!" notification
@@ -2276,11 +2650,73 @@ void saveFileAs(App& app, HWND hwnd) {
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
+bool editorReloadFromDisk(App& app, HWND hwnd) {
+    if (app.currentFile.empty()) return false;
+    std::ifstream in(toWide(app.currentFile), std::ios::binary);
+    if (!in) return false;
+    const std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    bool bom = false;
+    const std::wstring text = editorTextOfFile(content, bom);
+    app.editorBom = bom;
+    if (text != app.editorText) {
+        // Only what changed is replaced: carets before it stay, carets
+        // after it move with the text, and one Ctrl+Z brings back the rest
+        size_t begin = 0, oldEnd = app.editorText.size(), newEnd = text.size();
+        while (begin < oldEnd && begin < newEnd && app.editorText[begin] == text[begin]) ++begin;
+        while (oldEnd > begin && newEnd > begin && app.editorText[oldEnd - 1] == text[newEnd - 1]) {
+            --oldEnd;
+            --newEnd;
+        }
+        auto shifted = [&](size_t position) {
+            if (position <= begin) return position;
+            if (position < oldEnd) return std::min(position, newEnd);
+            return position - oldEnd + newEnd;
+        };
+        const size_t cursor = shifted(app.editorCursorPos);
+        pushReplaceUndo(app, begin, app.editorText.substr(begin, oldEnd - begin),
+                        text.substr(begin, newEnd - begin), app.editorCursorPos, cursor);
+        app.editorSelStart = shifted(app.editorSelStart);
+        app.editorSelEnd = shifted(app.editorSelEnd);
+        app.editorHasSelection = app.editorHasSelection && app.editorSelStart != app.editorSelEnd;
+        for (auto& caret : app.editorExtraCarets) {
+            caret.pos = shifted(caret.pos);
+            caret.anchor = shifted(caret.anchor);
+            caret.hasSelection = caret.hasSelection && caret.pos != caret.anchor;
+        }
+        app.editorText = text;
+        app.editorCursorPos = cursor;
+        app.editorDesiredCol = -1;
+        app.editorDocCountsStale = true;
+        rebuildLineStarts(app);
+        app.editorRowMetricsWidth = -1.0f;
+    }
+    app.editorDirty = false;
+    updateFileWriteTime(app);
+    app.sourceText = content;
+    annotationsParseSource(app);
+    editorReparse(app, true);
+    updateWindowTitle(app);
+    InvalidateRect(hwnd, nullptr, FALSE);
+    return true;
+}
+
 // --- Input handlers ---
 
 // Unsaved-changes dialog outcomes (shared by keyboard and mouse):
 // 1 = save and exit, 2 = discard changes, 3 = keep editing
 void confirmExitAction(App& app, HWND hwnd, int action) {
+    // Asked about the file changed on disk (#311): Reload takes the disk's
+    // text, as one step Ctrl+Z takes back; Keep mine goes on editing, and a
+    // save then writes these edits over the other program's
+    if (app.confirmExitExternal) {
+        app.confirmExitPending = false;
+        app.confirmExitExternal = false;
+        app.escPressedOnce = false;
+        if (action == 1) editorReloadFromDisk(app, hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
     if (action == 1) {
         app.confirmExitPending = false;
         saveEditorFile(app, hwnd);
@@ -2291,6 +2727,8 @@ void confirmExitAction(App& app, HWND hwnd, int action) {
         // continues — the failure toast explains itself
     } else if (action == 2) {
         app.confirmExitPending = false;
+        // Closing the tab, the text thrown away stays reopenable
+        tabKeepDiscardedEdit(app);
         app.editorDirty = false;
         exitEditMode(app);
     } else {
@@ -2331,6 +2769,9 @@ void confirmExitAction(App& app, HWND hwnd, int action) {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
         }
     }
+    // Kept only for the close it answered
+    app.discardedEditTabId = 0;
+    app.discardedEdit = {};
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
@@ -2604,10 +3045,16 @@ static void editorNavigate(App& app, WPARAM key, bool ctrl, bool shift) {
     }
 }
 
+static void editorInsertLink(App& app, HWND hwnd);
+
 void handleEditorKeyDown(App& app, HWND hwnd, WPARAM wParam) {
     if (!shortcutModifiersAllowed(static_cast<unsigned>(wParam))) return;
     bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    // The clipboard's older keys are the letters' own: Ctrl+Insert copies,
+    // Shift+Insert pastes, Shift+Delete cuts. The source knew none of them;
+    // Shift+Delete took the selection away without keeping it (#320)
+    takeClipboardKey(wParam, ctrl, shift);
 
     // The insert menu closes on Esc; any other key falls through to the
     // editor after dismissing it
@@ -2643,7 +3090,12 @@ void handleEditorKeyDown(App& app, HWND hwnd, WPARAM wParam) {
         auto sinceOpen = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - app.confirmExitOpenedAt).count();
         bool inGrace = sinceOpen < 600;
-        if (wParam == 'Y' || wParam == VK_RETURN || (ctrl && wParam == 'S')) {
+        // The question about a file changed on disk comes up unasked, maybe
+        // mid-word: Y and Enter wait out the grace as well, and Ctrl+S,
+        // which saves, does not answer Reload (#311)
+        const bool external = app.confirmExitExternal;
+        if (((wParam == 'Y' || wParam == VK_RETURN) && !(external && inGrace)) ||
+            (ctrl && wParam == 'S' && !external)) {
             confirmExitAction(app, hwnd, 1);
         } else if (wParam == 'N' && !inGrace) {
             confirmExitAction(app, hwnd, 2);
@@ -2727,6 +3179,18 @@ void handleEditorKeyDown(App& app, HWND hwnd, WPARAM wParam) {
         return;
     }
 
+    // Ctrl+Backspace and Ctrl+Delete take the word before and after the
+    // caret. The source knew neither: Ctrl+Delete did nothing, and
+    // Ctrl+Backspace typed the character Windows makes of it, a DEL nobody
+    // sees, into the file (#330)
+    if (ctrl && (wParam == VK_BACK || wParam == VK_DELETE)) {
+        editorDeleteWord(app, wParam == VK_DELETE);
+        scheduleReparse(app);
+        editorEnsureCursorVisible(app);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
+
     if (ctrl) {
         switch (wParam) {
             case 'S':
@@ -2791,69 +3255,9 @@ void handleEditorKeyDown(App& app, HWND hwnd, WPARAM wParam) {
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
                 return;
-            case 'V': {
-                if (!app.editorExtraCarets.empty()) {
-                    editorPasteAtCarets(app, hwnd, editorGetClipboard(hwnd));
-                    return;
-                }
-                std::wstring paste = editorGetClipboard(hwnd);
-                // A bitmap without text (a screenshot) saves as PNG beside
-                // the document and pastes as its markdown link
-                if (paste.empty() && !app.currentFile.empty() &&
-                    IsClipboardFormatAvailable(CF_BITMAP)) {
-                    namespace fs = std::filesystem;
-                    fs::path doc(toWide(app.currentFile));
-                    std::wstring stem = doc.stem().wstring();
-                    std::wstring name;
-                    fs::path target;
-                    for (int i = 1; i < 100; i++) {
-                        wchar_t suffix[24];
-                        swprintf_s(suffix, _countof(suffix),
-                                   L"-img-%02d.png", i);
-                        std::wstring candidate = stem + suffix;
-                        fs::path p = doc.parent_path() / candidate;
-                        std::error_code ec;
-                        if (!fs::exists(p, ec)) {
-                            name = candidate;
-                            target = p;
-                            break;
-                        }
-                    }
-                    if (!name.empty() &&
-                        clipboardImageToPngFile(app, hwnd,
-                                                target.wstring())) {
-                        std::wstring linkName = name;
-                        size_t sp = 0;  // spaces break the link target
-                        while ((sp = linkName.find(L' ', sp)) !=
-                               std::wstring::npos) {
-                            linkName.replace(sp, 1, L"%20");
-                            sp += 3;
-                        }
-                        paste = L"![image](" + linkName + L")";
-                    }
-                }
-                if (!paste.empty()) {
-                    if (app.editorHasSelection) editorDeleteSelection(app);
-                    // Excel range copies arrive as TSV: paste them as a
-                    // markdown table (#181). Ctrl+Shift+V pastes raw.
-                    if (!(GetKeyState(VK_SHIFT) & 0x8000) &&
-                        tsvLooksLikeTable(paste)) {
-                        paste = padTableForInsert(
-                            app, tsvToMarkdownTable(paste), app.editorCursorPos);
-                        signalPushKey(app, SIG_SUCCESS, SIGI_CHECK,
-                                      "toast.paste_table");
-                    }
-                    size_t before = app.editorCursorPos;
-                    app.editorText.insert(app.editorCursorPos, paste);
-                    app.editorCursorPos += paste.size();
-                    pushUndo(app, App::EditAction::Insert, before, paste, before, app.editorCursorPos);
-                    rebuildLineStarts(app);
-                    scheduleReparse(app);
-                    editorEnsureCursorVisible(app);
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                }
+            case 'V':
+                editorPasteClipboard(app, hwnd, shift);  // Ctrl+Shift+V: as it is
                 return;
-            }
             case 'P':
                 // Print preview of the document as currently edited, saved
                 // or not (openPrintPreview re-parses; Ctrl+E is the pane)
@@ -2898,6 +3302,14 @@ void handleEditorKeyDown(App& app, HWND hwnd, WPARAM wParam) {
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return;
             }
+            case 'K':
+                // The rail's Link button's shortcut
+                editorInsertLink(app, hwnd);
+                return;
+            case VK_OEM_2:
+                // Ctrl+/ switches to Live (docs/live-editor.md)
+                setEditorLive(app, hwnd, true);
+                return;
             case 'D':
                 // Select the word, then add its next occurrence (#251)
                 editorSelectNextOccurrence(app);
@@ -2935,12 +3347,14 @@ void handleEditorKeyDown(App& app, HWND hwnd, WPARAM wParam) {
 bool editorAltArrowKey(App& app, HWND hwnd, WPARAM wParam) {
     if (wParam != VK_UP && wParam != VK_DOWN) return false;
     if (!(GetKeyState(VK_MENU) & 0x8000) || (GetKeyState(VK_SHIFT) & 0x8000)) return false;
-    if (!sourceEditorHasFocus(app) || app.confirmExitPending || app.createRefPending ||
+    const bool live = editorLiveOn(app) && !(app.showSearch && app.searchActive) && !app.tableEditActive;
+    if ((!live && !sourceEditorHasFocus(app)) || app.confirmExitPending || app.createRefPending ||
         app.editCtxOpen || app.showSettings || app.showHelp || app.showThemeChooser ||
         app.showThemeEditor || app.showShortcutEditor || app.showPrintPreview ||
         app.showContextMenu || app.showTabMenu || app.showTabSwitcher) {
         return false;
     }
+    if (live) return liveAltArrow(app, hwnd, wParam);
     const bool down = wParam == VK_DOWN;
     if (GetKeyState(VK_CONTROL) & 0x8000) {
         editorAddCaretVertical(app, down);
@@ -3075,29 +3489,58 @@ static void editorToggleInlineMark(App& app, HWND hwnd,
 
 // --- Edit rail actions (design t8) --------------------------------------
 
-// Toggle a prefix ("- ", "> ", "- [ ] ") at the caret line's start
-static void editorToggleLinePrefix(App& app, HWND hwnd,
-                                   const std::wstring& prefix) {
-    size_t line = getLineFromPos(app, app.editorCursorPos);
-    size_t ls = app.editorLineStarts[line];
-    bool has = app.editorText.size() >= ls + prefix.size() &&
-               app.editorText.compare(ls, prefix.size(), prefix) == 0;
-    size_t before = app.editorCursorPos;
-    if (has) {
-        std::wstring removed = app.editorText.substr(ls, prefix.size());
-        app.editorText.erase(ls, prefix.size());
-        app.editorCursorPos =
-            before >= ls + prefix.size() ? before - prefix.size() : ls;
-        pushUndo(app, App::EditAction::Delete, ls, removed, before,
-                 app.editorCursorPos);
-    } else {
-        app.editorText.insert(ls, prefix);
-        app.editorCursorPos = before + prefix.size();
-        pushUndo(app, App::EditAction::Insert, ls, prefix, before,
-                 app.editorCursorPos);
+// A list or quote mark on every line a caret is on or a selection takes in
+// (#251, #306), or off them all when they all have it, as Live's rail makes
+// it: one undo step, the carets keeping to the text after the marks
+static void editorToggleLineMarks(App& app, HWND hwnd, live::LineMark::Kind kind) {
+    std::vector<App::EditorCaret> carets = editorAllCarets(app);
+    const std::wstring& t = app.editorText;
+    auto blankLine = [&](size_t line) {
+        size_t ls = app.editorLineStarts[line], le = t.find(L'\n', ls);
+        for (size_t i = ls; i < std::min(le, t.size()); ++i) {
+            if (t[i] != L' ' && t[i] != L'\t') return false;
+        }
+        return true;
+    };
+    // Each caret's lines; a selection ending at a line's start leaves it out
+    std::vector<std::pair<size_t, size_t>> spans;
+    size_t top = (size_t)-1, bottom = 0;
+    for (const auto& caret : carets) {
+        size_t a = caretStart(caret), b = caretEnd(caret);
+        size_t first = getLineFromPos(app, a), last = getLineFromPos(app, b);
+        if (b > a && last > first && app.editorLineStarts[last] == b) --last;
+        spans.push_back({first, last});
+        top = std::min(top, first);
+        bottom = std::max(bottom, last);
     }
+    // A blank line inside a selection of several lines is passed over; a
+    // caret's own line takes the mark even when blank
+    std::vector<char> take(bottom - top + 1, 0);  // 1: unless blank, 2: always
+    for (const auto& [first, last] : spans) {
+        for (size_t line = first; line <= last; ++line) {
+            take[line - top] = std::max(take[line - top], first != last ? (char)1 : (char)2);
+        }
+    }
+    std::vector<size_t> starts;
+    for (size_t line = top; line <= bottom; ++line) {
+        const char want = take[line - top];
+        if (want == 2 || (want == 1 && !blankLine(line))) starts.push_back(app.editorLineStarts[line]);
+    }
+    const std::vector<live::MarkEdit> edits = live::lineMarkEdits(t, starts, kind);
+    if (edits.empty()) return;
+    // One replace over the lines, however many
+    const size_t primary = carets.size() - 1, before = app.editorCursorPos;
+    for (auto& caret : carets) {
+        caret.pos = live::throughMarks(caret.pos, edits);
+        caret.anchor = live::throughMarks(caret.anchor, edits);
+        caret.desiredCol = -1;
+    }
+    const size_t from = edits.front().at, to = edits.back().at + edits.back().removed;
+    const std::wstring marked = live::markedSpan(t, edits);
+    pushReplaceUndo(app, from, t.substr(from, to - from), marked, before, carets[primary].pos);
+    app.editorText.replace(from, to - from, marked);
+    editorStoreCarets(app, std::move(carets), primary);
     rebuildLineStarts(app);
-    app.editorDesiredCol = -1;
     scheduleReparse(app);
     editorEnsureCursorVisible(app);
     InvalidateRect(hwnd, nullptr, FALSE);
@@ -3211,7 +3654,29 @@ static bool editorSelectionContainsPoint(App& app, size_t line, float x, float y
     return false;
 }
 
+void editorTouchSelection(App& app, int x, int y, bool begin) {
+    if (begin) {
+        focusSourceEditor(app);
+        app.editorExtraCarets.clear();
+    }
+    size_t first, last;
+    editorWordAt(app, editorPosFromClick(app, x, y), first, last);
+    auto& t = app.touch;
+    if (begin) {
+        t.editorWordStart = first;
+        t.editorWordEnd = last;
+    }
+    app.editorSelStart = std::min(first, t.editorWordStart);
+    app.editorSelEnd = std::max(last, t.editorWordEnd);
+    app.editorCursorPos = first < t.editorWordStart ? app.editorSelStart : app.editorSelEnd;
+    app.editorHasSelection = app.editorSelStart != app.editorSelEnd;
+    app.editorCaretUpstreamPos = std::wstring::npos;
+    app.editorDesiredCol = -1;
+    InvalidateRect(app.hwnd, nullptr, FALSE);
+}
+
 void editorPrepareContextMenuAt(App& app, int x, int y) {
+    if (editorLiveOn(app)) return;  // Live placed its caret already
     focusSourceEditor(app);
     size_t affinity = app.editorCaretUpstreamPos;
     size_t position = editorPosFromClick(app, x, y);
@@ -3243,7 +3708,7 @@ void editorInsertTableGrid(App& app, HWND hwnd, int cols, int rows) {
     editorInsertSnippet(app, hwnd, snippet, 2);
 }
 
-void editorInsertDiagramTemplate(App& app, HWND hwnd, int kind) {
+const wchar_t* diagramTemplate(int kind) {
     static const wchar_t* kTemplates[] = {
         // 0 flowchart
         L"```mermaid\nflowchart TD\n    A[Start] --> B{Decide}\n"
@@ -3277,10 +3742,16 @@ void editorInsertDiagramTemplate(App& app, HWND hwnd, int kind) {
         L"```plantuml\n@startuml\nstart\nif (Edited?) then (yes)\n"
         L"    :Save file;\nelse (no)\n    :Keep editing;\n"
         L"endif\nstop\n@enduml\n```\n",
+        // 10 mind map
+        L"```mermaid\nmindmap\n  root((Idea))\n    First\n    Second\n```\n",
     };
+    return kind >= 0 && kind <= 10 ? kTemplates[kind] : L"";
+}
+
+void editorInsertDiagramTemplate(App& app, HWND hwnd, int kind) {
     if (kind < 0 || kind > 9) return;
     // PlantUML fences are one char wider: caret lands inside the body
-    editorInsertSnippet(app, hwnd, kTemplates[kind], kind >= 7 ? 12 : 11);
+    editorInsertSnippet(app, hwnd, diagramTemplate(kind), kind >= 7 ? 12 : 11);
 }
 
 void editorInsertSnippetPublic(App& app, HWND hwnd,
@@ -3312,6 +3783,72 @@ void editorClipboardCopy(App& app, HWND hwnd) {
     }
 }
 
+void editorPasteClipboard(App& app, HWND hwnd, bool raw) {
+    if (!app.editorExtraCarets.empty()) {
+        editorPasteAtCarets(app, hwnd, editorGetClipboard(hwnd));
+        return;
+    }
+    std::wstring paste = editorGetClipboard(hwnd);
+    // A bitmap without text (a screenshot) saves as PNG beside
+    // the document and pastes as its markdown link
+    if (paste.empty() && !app.currentFile.empty() &&
+        IsClipboardFormatAvailable(CF_BITMAP)) {
+        namespace fs = std::filesystem;
+        fs::path doc(toWide(app.currentFile));
+        std::wstring stem = doc.stem().wstring();
+        std::wstring name;
+        fs::path target;
+        for (int i = 1; i < 100; i++) {
+            wchar_t suffix[24];
+            swprintf_s(suffix, _countof(suffix),
+                       L"-img-%02d.png", i);
+            std::wstring candidate = stem + suffix;
+            fs::path p = doc.parent_path() / candidate;
+            std::error_code ec;
+            if (!fs::exists(p, ec)) {
+                name = candidate;
+                target = p;
+                break;
+            }
+        }
+        if (!name.empty() &&
+            clipboardImageToPngFile(app, hwnd,
+                                    target.wstring())) {
+            std::wstring linkName = name;
+            size_t sp = 0;  // spaces break the link target
+            while ((sp = linkName.find(L' ', sp)) !=
+                   std::wstring::npos) {
+                linkName.replace(sp, 1, L"%20");
+                sp += 3;
+            }
+            paste = L"![image](" + linkName + L")";
+        }
+    }
+    if (paste.empty()) return;
+    if (app.editorHasSelection) editorDeleteSelection(app);
+    // Excel range copies arrive as TSV: paste them as a
+    // markdown table (#181). Ctrl+Shift+V pastes raw.
+    if (!raw && tsvLooksLikeTable(paste)) {
+        paste = padTableForInsert(
+            app, tsvToMarkdownTable(paste), app.editorCursorPos);
+        signalPushKey(app, SIG_SUCCESS, SIGI_CHECK,
+                      "toast.paste_table");
+    } else if (!raw && app.editorAssists) {
+        // Lines pasted on a list item are its items, as Enter makes them,
+        // and lines pasted in a quote its lines (#305)
+        paste = live::pasteMarks(app.editorText, app.editorCursorPos,
+                                 app.editorCursorPos, paste);
+    }
+    size_t before = app.editorCursorPos;
+    app.editorText.insert(app.editorCursorPos, paste);
+    app.editorCursorPos += paste.size();
+    pushUndo(app, App::EditAction::Insert, before, paste, before, app.editorCursorPos);
+    rebuildLineStarts(app);
+    scheduleReparse(app);
+    editorEnsureCursorVisible(app);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
 void editorClipboardPaste(App& app, HWND hwnd) {
     std::wstring paste = editorGetClipboard(hwnd);
     if (paste.empty()) return;
@@ -3326,6 +3863,9 @@ void editorClipboardPaste(App& app, HWND hwnd) {
         paste = padTableForInsert(app, tsvToMarkdownTable(paste),
                                   app.editorCursorPos);
         signalPushKey(app, SIG_SUCCESS, SIGI_CHECK, "toast.paste_table");
+    } else if (app.editorAssists) {
+        paste = live::pasteMarks(app.editorText, app.editorCursorPos,
+                                 app.editorCursorPos, paste);  // #305
     }
     size_t before = app.editorCursorPos;
     app.editorText.insert(app.editorCursorPos, paste);
@@ -3339,14 +3879,20 @@ void editorClipboardPaste(App& app, HWND hwnd) {
 }
 
 void editRailInvoke(App& app, HWND hwnd, int id) {
-    // Marks act at every caret and line prefixes on every caret line
-    // (#251); links, snippets and flyouts work at the primary caret
+    if (id == 30 || id == 31) {
+        setEditorLive(app, hwnd, id == 31);
+        return;
+    }
+    if (id == 24) {
+        editorCite(app, hwnd);  // Zotero's picker, or [@ and the list, in Source and Live alike
+        return;
+    }
+    if (editorLiveOn(app) && liveRailCommand(app, hwnd, id)) return;
+    // Marks act at every caret, and list and quote marks on every line the
+    // carets and the selections take in (#251, #306); links, snippets and
+    // flyouts work at the primary caret
     auto mark = [&](const wchar_t* text) {
         editorEditAtCarets(app, [&](size_t) { editorToggleInlineMark(app, hwnd, text); });
-    };
-    auto prefix = [&](const wchar_t* text) {
-        editorOneCaretPerLine(app);
-        editorEditAtCarets(app, [&](size_t) { editorToggleLinePrefix(app, hwnd, text); });
     };
     switch (id) {
         case 1: mark(L"**"); break;
@@ -3354,9 +3900,10 @@ void editRailInvoke(App& app, HWND hwnd, int id) {
         case 3: mark(L"~~"); break;
         case 4: mark(L"`"); break;
         case 5: editorInsertLink(app, hwnd); break;
-        case 10: prefix(L"- "); break;
-        case 11: prefix(L"- [ ] "); break;
-        case 12: prefix(L"> "); break;
+        case 10: editorToggleLineMarks(app, hwnd, live::LineMark::Bullet); break;
+        case 13: editorToggleLineMarks(app, hwnd, live::LineMark::Number); break;
+        case 11: editorToggleLineMarks(app, hwnd, live::LineMark::Task); break;
+        case 12: editorToggleLineMarks(app, hwnd, live::LineMark::Quote); break;
         case 20: openEditRailFlyout(app, hwnd, 1); break;  // size grid
         case 21: openEditRailFlyout(app, hwnd, 2); break;  // templates
         case 23: openEditRailFlyout(app, hwnd, 3); break;  // pandoc
@@ -3566,6 +4113,8 @@ static void editorCharInputAtCaret(App& app, HWND hwnd, WPARAM wParam) {
 
     if (ch == 27) return; // ESC handled in KeyDown
     if (ch < 32 && ch != L'\n') return; // Ignore other control chars
+    // Ctrl+Backspace's character: the key-down took the word (#330)
+    if (ch == 0x7F) return;
 
     // A quote, bracket or Markdown marker typed over a selection wraps it
     // (#251); the assists switch turns this off with the other helpers
@@ -3593,6 +4142,194 @@ static void editorCharInputAtCaret(App& app, HWND hwnd, WPARAM wParam) {
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
+// --- The citation list and the Cite button (docs/citations.md) ---
+// Live's popup, kept for the source: typing a key after an @ opens it under
+// the @, with the bibliography's keys or the document's own ids
+
+static LiveText& sourceCites(const App& app) {
+    static std::map<const App*, LiveText> lists;
+    return lists[&app];
+}
+
+const LiveText& editorCompletion(const App& app) { return sourceCites(app); }
+
+// One caret in the source as it shows, with the keys
+static bool sourceTyping(const App& app) {
+    return app.editMode && !editorLiveOn(app) && !app.editorReadingPreview && app.editorExtraCarets.empty() &&
+           !app.editorHasSelection && !(app.showSearch && app.searchActive) && !app.gotoLineOpen && !app.confirmExitPending;
+}
+
+// Open, with its key still under the caret; a list left from another
+// document or mode is put away
+static bool sourceCitesOpen(App& app) {
+    LiveText& list = sourceCites(app);
+    if (list.popup == LiveText::Popup::None) return false;
+    size_t at = 0;
+    if (sourceTyping(app) && !list.choices.empty() && live::citeAt(app.editorText, app.editorCursorPos, at) &&
+        at + 1 == list.popupFrom) {
+        return true;
+    }
+    list.popup = LiveText::Popup::None;
+    list.choices.clear();
+    return false;
+}
+
+void editorCompletionFollow(App& app, bool typed) {
+    LiveText& list = sourceCites(app);
+    // Typing opens it; a key that only moves the caret, or edits elsewhere, does not
+    const bool edited = typed && list.popupRevision != app.editorTextRevision;
+    list.popupRevision = app.editorTextRevision;
+    if (!sourceTyping(app)) {
+        list.popup = LiveText::Popup::None;
+        list.choices.clear();
+        return;
+    }
+    live::Host host;
+    host.cites = [&app](const std::wstring& text, size_t from, size_t caret) { return citeChoices(app, text, from, caret); };
+    live::followCites(list, app.editorText, app.editorCursorPos, edited, host);
+}
+
+// Text put in at the caret, over the selection, as one step
+static void editorPutAtCaret(App& app, HWND hwnd, const std::wstring& text) {
+    const size_t from = app.editorHasSelection ? editorSelMin(app) : app.editorCursorPos;
+    const size_t to = app.editorHasSelection ? editorSelMax(app) : app.editorCursorPos;
+    editorReplaceRangeExternal(app, from, to, text);
+    app.editorSelStart = app.editorSelEnd = app.editorCursorPos;
+    scheduleReparse(app);
+    editorEnsureCursorVisible(app);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// The key picked, in place of the one typed, its ] with it
+static void editorPickCite(App& app, HWND hwnd, int index) {
+    LiveText& list = sourceCites(app);
+    if (index < 0 || index >= (int)list.choices.size()) return;
+    size_t after = 0;
+    const live::MarkEdit edit =
+        live::citeEdit(app.editorText, app.editorCursorPos, list.popupFrom, list.choices[index].label, after);
+    list.popup = LiveText::Popup::None;
+    list.choices.clear();
+    editorReplaceRangeExternal(app, edit.at, edit.at + edit.removed, edit.with);
+    app.editorCursorPos = app.editorSelStart = app.editorSelEnd = std::min(after, app.editorText.size());
+    list.popupRevision = app.editorTextRevision;  // what went in opens nothing
+    scheduleReparse(app);
+    editorEnsureCursorVisible(app);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+bool editorCompletionKeyDown(App& app, HWND hwnd, WPARAM key) {
+    if (!sourceCitesOpen(app)) return false;
+    LiveText& list = sourceCites(app);
+    const int count = (int)list.choices.size();
+    switch (key) {
+        case VK_UP:
+        case VK_DOWN:
+            if (GetKeyState(VK_CONTROL) & 0x8000) return false;
+            list.choice = (list.choice + (key == VK_DOWN ? 1 : count - 1)) % count;
+            break;
+        case VK_RETURN:
+        case VK_TAB:
+            editorPickCite(app, hwnd, list.choice);
+            break;
+        case VK_ESCAPE:
+            live::closePopup(list);  // and typing on keeps it closed
+            break;
+        default:
+            return false;
+    }
+    InvalidateRect(hwnd, nullptr, FALSE);
+    return true;
+}
+
+void renderEditorCompletion(App& app) {
+    LiveText& list = sourceCites(app);
+    list.popupHits.clear();
+    D2D1_POINT_2F at{};
+    if (!sourceCitesOpen(app) || !app.editorTextFormat || !editorCaretPointAt(app, list.popupFrom, false, at)) return;
+    // Under the @'s line, over the page beside it if it must
+    const float lineHeight = app.editorTextFormat->GetFontSize() * 1.5f;
+    live::drawPopup(app, list, at, at.y + lineHeight,
+                    D2D1::RectF(editRailWidth(app), chromeTopHeight(app), (float)app.width, (float)app.height));
+}
+
+bool editorCompletionMouseDown(App& app, HWND hwnd, int x, int y) {
+    if (!sourceCitesOpen(app)) return false;
+    LiveText& list = sourceCites(app);
+    const int hit = live::hitAt(list, (float)x, (float)y);
+    if (hit >= 0) {
+        editorPickCite(app, hwnd, hit);
+        return true;
+    }
+    // A press elsewhere puts it away, and goes on
+    list.popup = LiveText::Popup::None;
+    list.choices.clear();
+    InvalidateRect(hwnd, nullptr, FALSE);
+    return false;
+}
+
+bool editorCompletionMouseMove(App& app, HWND hwnd, int x, int y) {
+    LiveText& list = sourceCites(app);
+    if (list.popup == LiveText::Popup::None) return false;
+    const int hit = live::hitAt(list, (float)x, (float)y);
+    if (hit != list.hoverHit) {
+        list.hoverHit = hit;
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+    return hit >= 0;
+}
+
+void editorCite(App& app, HWND hwnd) {
+    // One picker at a time: a click while it is open waits with it
+    if (app.citeWaiting) return;
+    app.citeWaiting = true;
+    app.citeTab = app.tabs.empty() ? -1 : app.tabs[std::clamp(app.activeTab, 0, (int)app.tabs.size() - 1)].id;
+    zotero::ask(hwnd, ++app.citeRequest);
+}
+
+void editorCiteAnswer(App& app, HWND hwnd, WPARAM request, LPARAM answer) {
+    std::unique_ptr<zotero::Answer> got(reinterpret_cast<zotero::Answer*>(answer));
+    if (!got || (unsigned)request != app.citeRequest) return;
+    app.citeWaiting = false;
+    // The document that asked: in front, or parked in its tab
+    int asked = -1;
+    for (int i = 0; i < (int)app.tabs.size(); ++i) {
+        if (app.tabs[i].id == app.citeTab) asked = i;
+    }
+    const bool front = app.editMode && (app.tabs.empty() || asked == app.activeTab);
+    if (got->kind == zotero::Answer::Failed) {
+        signalPushKey(app, SIG_WARN, SIGI_WARNING, "toast.cite_failed");
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
+    if (got->kind == zotero::Answer::Picked) {
+        if (got->citation.empty()) return;  // the picker was cancelled
+        const std::wstring citation = fromUtf8(got->citation);
+        if (front) {
+            editorPutAtCaret(app, hwnd, citation);
+        } else if (asked >= 0 && app.tabs[asked].editMode) {
+            App::DocTab& tab = app.tabs[asked];
+            const size_t at = std::min(tab.editorCursor, tab.editorText.size());
+            tab.editorText.insert(at, citation);
+            tab.editorCursor = at + citation.size();
+            tab.editorDirty = true;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return;
+    }
+    // No Zotero: [@ at the caret, and the document's list
+    if (!front) return;
+    if (editorLiveOn(app)) {
+        liveTypeCitation(app, hwnd);
+    } else {
+        editorPutAtCaret(app, hwnd, L"[@");
+        editorCompletionFollow(app, true);
+    }
+    // Nothing to list: a word on where citations come from
+    if ((editorLiveOn(app) ? liveText(app) : sourceCites(app)).popup == LiveText::Popup::None) {
+        signalHintKey(app, SIGI_INFO, "toast.cite_none");
+    }
+}
+
 // --- IME support ---
 
 // Place the IME composition window at the caret so candidate lists for
@@ -3617,7 +4354,14 @@ void editorPositionImeWindow(App& app, HWND hwnd) {
     }
 
     D2D1_POINT_2F point{};
-    if (editorCaretPoint(app, point)) {
+    float liveHeight = 0;
+    if (liveCaretClientPoint(app, point, liveHeight)) {
+        // The Live page's caret
+        COMPOSITIONFORM cf{};
+        cf.dwStyle = CFS_POINT;
+        cf.ptCurrentPos = {(LONG)point.x, (LONG)(point.y + liveHeight)};
+        ImmSetCompositionWindow(himc, &cf);
+    } else if (editorCaretPoint(app, point)) {
         float lineHeight = app.editorTextFormat->GetFontSize() * 1.5f;
         COMPOSITIONFORM cf{};
         cf.dwStyle = CFS_POINT;
@@ -3812,6 +4556,29 @@ static bool overEditorScrollbar(const App& app, float x, float y) {
            x <= editorWidth - dpi(app, 2.0f) && y >= chromeTopHeight(app);
 }
 
+ScrollbarGeometry editorScrollbarH(const App& app) {
+    ScrollbarGeometry bar;
+    if (editorWrapOn(app) || !app.editorTextFormat) return bar;
+    // As far as the caret follows a line's end: the widest line by its
+    // columns, or past it when the caret took the pane further
+    const float charWidth = app.editorCharWidth > 0 ? app.editorCharWidth : app.editorTextFormat->GetFontSize() * 0.6f;
+    const float view = editorTextMaxWidth(app) - dpi(app, 12.0f);
+    bar.maxScroll = std::max(0.0f, std::max((float)app.editorWidestColumns * charWidth - view, app.editorScrollX));
+    bar.trackStart = editorTextX(app);
+    bar.trackLength = std::max(0.0f, editorPaneWidth(app) - dpi(app, 14.0f) - bar.trackStart);
+    if (bar.maxScroll <= 0) return bar;
+    bar.thumbLength = std::max(bar.trackLength * view / (view + bar.maxScroll), dpi(app, 30.0f));
+    bar.thumbStart = bar.trackStart + std::clamp(app.editorScrollX / bar.maxScroll, 0.0f, 1.0f) * (bar.trackLength - bar.thumbLength);
+    return bar;
+}
+
+// The band the bar along the editor's foot takes presses in (#314)
+static bool overEditorScrollbarH(const App& app, float x, float y) {
+    const ScrollbarGeometry bar = editorScrollbarH(app);
+    return bar.maxScroll > 0 && y >= (float)app.height - dpi(app, 14.0f) && x >= bar.trackStart &&
+           x <= bar.trackStart + bar.trackLength;
+}
+
 void handleEditorMouseDown(App& app, HWND hwnd, int x, int y) {
     float editorWidth = editorPaneWidth(app);
 
@@ -3834,6 +4601,20 @@ void handleEditorMouseDown(App& app, HWND hwnd, int x, int y) {
         app.editorScrollbarDragging = true;
         app.editorScrollbarDragStartY = (float)y;
         app.editorScrollbarDragStartScroll = app.editorScrollY;
+        SetCapture(hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
+    // The bar along the foot, as the side one: long unwrapped lines could
+    // be read across only by following the caret (#314)
+    if (overEditorScrollbarH(app, (float)x, (float)y)) {
+        const ScrollbarGeometry bar = editorScrollbarH(app);
+        if ((float)x < bar.thumbStart || (float)x > bar.thumbStart + bar.thumbLength) {
+            app.editorScrollX = bar.scrollForThumb((float)x - bar.thumbLength * 0.5f);
+        }
+        app.editorScrollbarHDragging = true;
+        app.editorScrollbarHDragStartX = (float)x;
+        app.editorScrollbarHDragStartScroll = app.editorScrollX;
         SetCapture(hwnd);
         InvalidateRect(hwnd, nullptr, FALSE);
         return;
@@ -3891,36 +4672,23 @@ void handleEditorMouseDown(App& app, HWND hwnd, int x, int y) {
     app.lastClickX = x;
     app.lastClickY = y;
 
-    if (app.clickCount == 2) {
+    if (app.clickCount >= 2) {
         app.editorCaretUpstreamPos = std::wstring::npos;
-        // Double-click: select run of same character class (handles CJK,
-        // which has no spaces between words)
-        size_t wordStart = clickPos;
-        size_t wordEnd = clickPos;
-        int cls = 0;
-        if (clickPos < app.editorText.size()) cls = editorCharClass(app.editorText[clickPos]);
-        if (cls == 0 && clickPos > 0) {
-            // Clicked just past the end of a word: select the run before
-            cls = editorCharClass(app.editorText[clickPos - 1]);
-            if (cls != 0) { wordStart = clickPos - 1; wordEnd = clickPos; }
-        }
-        if (cls != 0) {
-            while (wordStart > 0 && editorCharClass(app.editorText[wordStart - 1]) == cls) wordStart--;
-            while (wordEnd < app.editorText.size() && editorCharClass(app.editorText[wordEnd]) == cls) wordEnd++;
-        }
-        app.editorSelStart = wordStart;
-        app.editorSelEnd = wordEnd;
-        app.editorCursorPos = wordEnd;
-        app.editorHasSelection = (wordStart != wordEnd);
-    } else if (app.clickCount == 3) {
-        app.editorCaretUpstreamPos = std::wstring::npos;
-        // Triple-click: select line
-        size_t line = getLineFromPos(app, clickPos);
-        app.editorSelStart = app.editorLineStarts[line];
-        app.editorSelEnd = getLineEnd(app, line);
-        if (app.editorSelEnd < app.editorText.size()) app.editorSelEnd++; // include \n
-        app.editorCursorPos = app.editorSelEnd;
-        app.editorHasSelection = true;
+        // Double-click: the run of one character class, as CJK has no
+        // spaces between words; triple-click: the line, its newline too
+        size_t first = clickPos, last = clickPos;
+        editorUnitAt(app, clickPos, app.clickCount, first, last);
+        app.editorSelStart = first;
+        app.editorSelEnd = last;
+        app.editorCursorPos = last;
+        app.editorHasSelection = (first != last);
+        // A drag on from here grows the selection by words or lines, as
+        // Live's does (#313)
+        app.editorSelectUnit = app.clickCount;
+        app.editorUnitFrom = first;
+        app.editorUnitTo = last;
+        app.editorSelecting = true;
+        SetCapture(hwnd);
     } else {
         // Single click
         if (shift && app.editorHasSelection) {
@@ -3949,6 +4717,7 @@ void handleEditorMouseDown(App& app, HWND hwnd, int x, int y) {
             app.editorSelEnd = clickPos;
             app.editorHasSelection = false;
         }
+        app.editorSelectUnit = 1;
         app.editorSelecting = true;
         SetCapture(hwnd);
     }
@@ -3962,8 +4731,8 @@ void handleEditorMouseUp(App& app, HWND hwnd, int x, int y) {
         editorTextDragRelease(app, hwnd, x, y);
         return;
     }
-    if (app.editorScrollbarDragging) {
-        app.editorScrollbarDragging = false;
+    if (app.editorScrollbarDragging || app.editorScrollbarHDragging) {
+        app.editorScrollbarDragging = app.editorScrollbarHDragging = false;
         ReleaseCapture();
         return;
     }
@@ -4003,19 +4772,8 @@ void handleEditorMouseMove(App& app, HWND hwnd, int x, int y) {
         return;
     }
 
-    // Insert-menu hover: rows highlight, parents open their submenu
-    if (editCtxMouseMove(app, x, y)) {
-        SetCursor(LoadCursor(nullptr, IDC_ARROW));
-        return;
-    }
-
-    // Rail hover (design t8/t11)
-    if (editRailMouseMove(app, hwnd, x, y)) {
-        SetCursor(LoadCursor(nullptr,
-                             app.editRailHover ? IDC_HAND : IDC_ARROW));
-        return;
-    }
-
+    // A dragged scrollbar owns the pointer wherever it goes, over the
+    // rail too
     if (app.editorScrollbarDragging) {
         // The pointer stays an arrow for the whole drag, over the text too (#280)
         SetCursor(LoadCursor(nullptr, IDC_ARROW));
@@ -4027,6 +4785,30 @@ void handleEditorMouseMove(App& app, HWND hwnd, int x, int y) {
             app.editorScrollY = std::clamp(app.editorScrollbarDragStartScroll + delta, 0.0f, bar.maxScroll);
         }
         InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
+    if (app.editorScrollbarHDragging) {
+        SetCursor(LoadCursor(nullptr, IDC_ARROW));
+        const ScrollbarGeometry bar = editorScrollbarH(app);
+        const float travel = bar.trackLength - bar.thumbLength;
+        if (bar.maxScroll > 0 && travel > 0) {
+            const float delta = ((float)x - app.editorScrollbarHDragStartX) / travel * bar.maxScroll;
+            app.editorScrollX = std::clamp(app.editorScrollbarHDragStartScroll + delta, 0.0f, bar.maxScroll);
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
+
+    // Insert-menu hover: rows highlight, parents open their submenu
+    if (editCtxMouseMove(app, x, y)) {
+        SetCursor(LoadCursor(nullptr, IDC_ARROW));
+        return;
+    }
+
+    // Rail hover (design t8/t11)
+    if (editRailMouseMove(app, hwnd, x, y)) {
+        SetCursor(LoadCursor(nullptr,
+                             app.editRailHover ? IDC_HAND : IDC_ARROW));
         return;
     }
 
@@ -4046,8 +4828,22 @@ void handleEditorMouseMove(App& app, HWND hwnd, int x, int y) {
         static HCURSOR cursorIBeam = LoadCursor(nullptr, IDC_IBEAM);
         SetCursor(cursorIBeam);
         size_t pos = editorPosFromClick(app, x, y);
-        app.editorSelEnd = pos;
-        app.editorCursorPos = pos;
+        if (app.editorSelectUnit < 2) {
+            app.editorSelEnd = pos;
+            app.editorCursorPos = pos;
+        } else {
+            // By whole words or lines, keeping the one the clicks took
+            // whichever way the drag runs (#313)
+            size_t first = pos, last = pos;
+            editorUnitAt(app, pos, app.editorSelectUnit, first, last);
+            if (first < app.editorUnitFrom) {
+                app.editorSelStart = app.editorUnitTo;
+                app.editorSelEnd = app.editorCursorPos = first;
+            } else {
+                app.editorSelStart = app.editorUnitFrom;
+                app.editorSelEnd = app.editorCursorPos = std::max(last, app.editorUnitTo);
+            }
+        }
         app.editorHasSelection = (app.editorSelStart != app.editorSelEnd);
         InvalidateRect(hwnd, nullptr, FALSE);
         return;
@@ -4066,7 +4862,7 @@ void handleEditorMouseMove(App& app, HWND hwnd, int x, int y) {
         (float)x < editorWidth + editSeamWidth(app)) {
         SetCursor(cursorSizeWE);
         return;
-    } else if (overEditorScrollbar(app, (float)x, (float)y)) {
+    } else if (overEditorScrollbar(app, (float)x, (float)y) || overEditorScrollbarH(app, (float)x, (float)y)) {
         SetCursor(cursorArrow);  // a control, not text (#280)
         return;
     } else if (x < editorWidth) {
@@ -4076,11 +4872,19 @@ void handleEditorMouseMove(App& app, HWND hwnd, int x, int y) {
     // Preview pane cursor is handled by the normal handleMouseMove.
 }
 
+bool editorScrollHorizontally(App& app, HWND hwnd, float dx) {
+    const ScrollbarGeometry bar = editorScrollbarH(app);
+    if (bar.maxScroll <= 0) return false;
+    app.editorScrollX = std::clamp(app.editorScrollX + dx, 0.0f, bar.maxScroll);
+    InvalidateRect(hwnd, nullptr, FALSE);
+    return true;
+}
+
 void handleEditorMouseWheel(App& app, HWND hwnd, float delta) {
-    // Shift+wheel pans long unwrapped lines horizontally (#77)
+    // Shift+wheel pans long unwrapped lines horizontally (#77), as far as
+    // the widest one reaches (#314)
     if (!editorWrapOn(app) && (GetKeyState(VK_SHIFT) & 0x8000)) {
-        app.editorScrollX = std::max(0.0f, app.editorScrollX - delta * dpi(app, 60.0f));
-        InvalidateRect(hwnd, nullptr, FALSE);
+        editorScrollHorizontally(app, hwnd, -delta * dpi(app, 60.0f));
         return;
     }
     app.editorScrollY -= delta * dpi(app, 60.0f);
@@ -4155,7 +4959,7 @@ static void editorFillRangeRects(App& app, IDWriteTextLayout* layout,
 static void editorFillExtraSelections(App& app, IDWriteTextLayout* layout,
                                       float originX, float lineY, size_t lineStart,
                                       size_t lineLen, float lineHeight, float charWidth) {
-    const D2D1_COLOR_F color = D2D1::ColorF(0.2f, 0.4f, 0.9f, 0.35f);
+    const D2D1_COLOR_F color = themeSelectionColor(app.theme, D2D1::ColorF(0.2f, 0.4f, 0.9f, 0.35f));
     for (const auto& caret : app.editorExtraCarets) {
         if (!caret.hasSelection) continue;
         const size_t start = caretStart(caret), end = caretEnd(caret);
@@ -4180,7 +4984,7 @@ static void editorDrawExtraCarets(App& app, float lineHeight) {
     if (app.editorExtraCarets.empty() || !app.cursorBlinkOn || !sourceEditorHasFocus(app)) {
         return;
     }
-    app.brush->SetColor(app.theme.text);
+    app.brush->SetColor(app.theme.caret.value_or(app.theme.text));
     for (const auto& caret : app.editorExtraCarets) {
         D2D1_POINT_2F point{};
         if (!editorCaretPointAt(app, caret.pos, caret.upstream == caret.pos, point)) continue;
@@ -4243,6 +5047,8 @@ static void renderEditorWrapped(App& app, float editorWidth) {
         selMin = editorSelMin(app);
         selMax = editorSelMax(app);
     }
+    // The marks are drawn where the words are now
+    if (app.showSearch) editorSearchRefresh(app);
     bool hasSearchMatches = app.showSearch && !app.searchQuery.empty() &&
                             !app.editorSearchMatches.empty();
     size_t searchScanIdx = 0;
@@ -4274,7 +5080,7 @@ static void renderEditorWrapped(App& app, float editorWidth) {
         if (app.editorHasSelection && selMax > lineStart && selMin < lineStart + lineLen + 1) {
             size_t hlStart = (selMin > lineStart) ? selMin - lineStart : 0;
             size_t hlEnd = std::min(selMax - lineStart, lineLen);
-            D2D1_COLOR_F selColor = D2D1::ColorF(0.2f, 0.4f, 0.9f, 0.35f);
+            D2D1_COLOR_F selColor = themeSelectionColor(app.theme, D2D1::ColorF(0.2f, 0.4f, 0.9f, 0.35f));
             editorFillRangeRects(app, lineLayout, textX, lineY, hlStart, hlEnd - hlStart, selColor);
             if (selMax > lineStart + lineLen && selMin <= lineStart + lineLen) {
                 // Newline included: mark one cell past the end of the last row
@@ -4325,7 +5131,7 @@ static void renderEditorWrapped(App& app, float editorWidth) {
         if (app.cursorBlinkOn && sourceEditorHasFocus(app) && i == curLine) {
             D2D1_POINT_2F point{};
             if (editorCaretPoint(app, point)) {
-                app.brush->SetColor(app.theme.text);
+                app.brush->SetColor(app.theme.caret.value_or(app.theme.text));
                 app.renderTarget->FillRectangle(
                     D2D1::RectF(point.x, point.y, point.x + dpi(app, 2.0f), point.y + lineHeight),
                     app.brush);
@@ -4350,6 +5156,7 @@ static void renderEditorWrapped(App& app, float editorWidth) {
 
 void renderEditor(App& app, float editorWidth) {
     if (!app.editorTextFormat || app.editorLineStarts.empty()) return;
+    sourceHighlightFrame(app);
 
     if (editorWrapOn(app)) {
         renderEditorWrapped(app, editorWidth);
@@ -4392,10 +5199,11 @@ void renderEditor(App& app, float editorWidth) {
 
     // Search match scanning index (both sorted by position, so we advance together)
     size_t searchScanIdx = 0;
+    if (app.showSearch) editorSearchRefresh(app);
     bool hasSearchMatches = app.showSearch && !app.searchQuery.empty() && !app.editorSearchMatches.empty();
 
     // Advance search scan index to first match that could overlap visible lines
-    if (hasSearchMatches && firstVisible > 0) {
+    if (hasSearchMatches && firstVisible > 0 && firstVisible < (int)app.editorLineStarts.size()) {
         size_t firstVisiblePos = app.editorLineStarts[firstVisible];
         while (searchScanIdx < app.editorSearchMatches.size() &&
                app.editorSearchMatches[searchScanIdx].startPos + app.editorSearchMatches[searchScanIdx].length <= firstVisiblePos) {
@@ -4431,7 +5239,7 @@ void renderEditor(App& app, float editorWidth) {
             } else {
                 hlX2 = textBase + editorColToX(app, lineLayout, hlEnd);
             }
-            app.brush->SetColor(D2D1::ColorF(0.2f, 0.4f, 0.9f, 0.35f));
+            app.brush->SetColor(themeSelectionColor(app.theme, D2D1::ColorF(0.2f, 0.4f, 0.9f, 0.35f)));
             app.renderTarget->FillRectangle(
                 D2D1::RectF(hlX1, lineY, hlX2, lineY + lineHeight), app.brush);
         }
@@ -4486,7 +5294,7 @@ void renderEditor(App& app, float editorWidth) {
     if (app.cursorBlinkOn && sourceEditorHasFocus(app)) {
         D2D1_POINT_2F point{};
         if (editorCaretPoint(app, point)) {
-            app.brush->SetColor(app.theme.text);
+            app.brush->SetColor(app.theme.caret.value_or(app.theme.text));
             app.renderTarget->FillRectangle(
                 D2D1::RectF(point.x, point.y, point.x + dpi(app, 2.0f), point.y + lineHeight), app.brush);
         }
@@ -4523,6 +5331,16 @@ void renderEditor(App& app, float editorWidth) {
                               editorBottomClearance(app, lineHeight);
 
     renderEditorScrollbar(app, editorWidth);
+    // And along the foot, while lines run past the pane (#314)
+    const ScrollbarGeometry across = editorScrollbarH(app);
+    if (across.maxScroll > 0) {
+        float shade = app.theme.isDark ? 1.0f : 0.0f;
+        app.brush->SetColor(D2D1::ColorF(shade, shade, shade, app.editorScrollbarHDragging ? 0.45f : 0.3f));
+        app.renderTarget->FillRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(across.thumbStart, (float)app.height - dpi(app, 10.0f),
+                                           across.thumbStart + across.thumbLength, (float)app.height - dpi(app, 4.0f)), 3, 3),
+            app.brush);
+    }
 
     app.renderTarget->PopAxisAlignedClip();
 }
@@ -4641,20 +5459,21 @@ void renderGotoLinePrompt(App& app) {
     if (!app.gotoLineOpen || !format) return;
     const D2D1_RECT_F box = gotoLinePromptBox(app);
     const float h = box.bottom - box.top;
-    D2D1_COLOR_F shadow = D2D1::ColorF(0, 0, 0, app.theme.isDark ? 0.35f : 0.12f);
+    // A popup: a CSS theme's --ui-panel, --ui-text and --ui-accent
+    D2D1_COLOR_F shadow = D2D1::ColorF(0, 0, 0, themeUiDark(app.theme) ? 0.35f : 0.12f);
     app.brush->SetColor(shadow);
     app.renderTarget->FillRoundedRectangle(
         D2D1::RoundedRect(D2D1::RectF(box.left, box.top + dpi(app, 2.0f), box.right, box.bottom + dpi(app, 3.0f)),
                           dpi(app, 9.0f), dpi(app, 9.0f)), app.brush);
-    app.brush->SetColor(app.theme.background);
+    app.brush->SetColor(themeUiPanel(app.theme, app.theme.background));
     app.renderTarget->FillRoundedRectangle(D2D1::RoundedRect(box, dpi(app, 8.0f), dpi(app, 8.0f)), app.brush);
-    D2D1_COLOR_F border = app.theme.accent;
+    D2D1_COLOR_F border = themeUiAccent(app.theme);
     border.a = 0.6f;
     app.brush->SetColor(border);
     app.renderTarget->DrawRoundedRectangle(D2D1::RoundedRect(box, dpi(app, 8.0f), dpi(app, 8.0f)), app.brush,
                                            dpi(app, 1.2f));
     // "Go to line  123|        1–N"
-    D2D1_COLOR_F muted = app.theme.text;
+    D2D1_COLOR_F muted = themeUiText(app.theme);
     muted.a = 0.55f;
     const float pad = dpi(app, 12.0f);
     // The format draws from the top: centre its line in the box
@@ -4669,11 +5488,11 @@ void renderGotoLinePrompt(App& app) {
     app.renderTarget->DrawText(range.c_str(), (UINT32)range.size(), format,
                                D2D1::RectF(box.right - pad - rangeW, textTop, box.right - pad, box.bottom), app.brush);
     const float inputX = box.left + pad + labelW + dpi(app, 12.0f);
-    app.brush->SetColor(app.theme.text);
+    app.brush->SetColor(themeUiText(app.theme));
     app.renderTarget->DrawText(app.gotoLineInput.c_str(), (UINT32)app.gotoLineInput.size(), format,
                                D2D1::RectF(inputX, textTop, box.right - pad - rangeW, box.bottom), app.brush);
     const float caretX = inputX + measureText(app, app.gotoLineInput.c_str(), format) + dpi(app, 1.0f);
-    app.brush->SetColor(app.theme.accent);
+    app.brush->SetColor(themeUiAccent(app.theme));
     app.renderTarget->FillRectangle(
         D2D1::RectF(caretX, box.top + h * 0.25f, caretX + dpi(app, 1.5f), box.bottom - h * 0.25f), app.brush);
 }

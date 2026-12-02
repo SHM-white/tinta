@@ -84,6 +84,18 @@ struct ParserContext {
     // added an element, so its leave pops only that (see kMaxBlockNesting)
     std::vector<bool> nestPushed;
     std::vector<bool> spanPushed;
+    bool escapedSigns = false;  // some text holds an escaped-sign stand-in
+    // An HTML block that ended, at a blank line, with its <table> still
+    // open (#325): the HTML blocks right after it are the rest of it, and
+    // it is read once they are in
+    Element* openTable = nullptr;
+
+    void readOpenTable() {
+        if (!openTable) return;
+        parseHtmlIntoElements(openTable->text, openTable);
+        openTable->text.clear();
+        openTable = nullptr;
+    }
 
     ParserContext() {
         root = std::make_shared<Element>(ElementType::Document);
@@ -198,11 +210,44 @@ struct ParserContext {
 
 static void flushPendingHtml(ParserContext* ctx);
 
+// Whether raw HTML leaves a <table> open: more of them start than end. One
+// named in a comment (a review note's words) is no table
+static bool leavesTableOpen(const std::string& html) {
+    int open = 0;
+    for (size_t at = html.find('<'); at != std::string::npos; at = html.find('<', at + 1)) {
+        if (html.compare(at, 4, "<!--") == 0) {
+            at = html.find("-->", at);
+            if (at == std::string::npos) break;
+            continue;
+        }
+        const bool closing = at + 1 < html.size() && html[at + 1] == '/';
+        const size_t name = at + (closing ? 2 : 1);
+        if (html.size() < name + 5) break;
+        static const char kTable[] = "table";
+        size_t k = 0;
+        while (k < 5 && tolower((unsigned char)html[name + k]) == kTable[k]) k++;
+        if (k < 5) continue;
+        const char after = name + 5 < html.size() ? html[name + 5] : '>';
+        if (after != '>' && after != '/' && !isspace((unsigned char)after)) continue;
+        open = std::max(0, open + (closing ? -1 : 1));
+    }
+    return open > 0;
+}
+
 // MD4C callbacks
 static int enterBlockCallback(MD_BLOCKTYPE type, void* detail, void* userdata) {
     auto* ctx = static_cast<ParserContext*>(userdata);
     flushPendingHtml(ctx);
     ctx->flushText();
+    if (ctx->openTable) {
+        if (type == MD_BLOCK_HTML && ctx->current() == ctx->openTable->parent) {
+            ctx->openTable->text += '\n';
+            ctx->elementStack.push(ctx->openTable);
+            ctx->openTable = nullptr;
+            return 0;
+        }
+        ctx->readOpenTable();
+    }
     ctx->openAnchors = 0;  // inline HTML pairs up within one block
     // A nested block (a sublist after a tight item's text) ends the
     // parent's open inline HTML spans rather than landing inside them
@@ -223,6 +268,7 @@ static int enterBlockCallback(MD_BLOCKTYPE type, void* detail, void* userdata) {
             auto* h = static_cast<MD_BLOCK_H_DETAIL*>(detail);
             elem = std::make_shared<Element>(ElementType::Heading);
             elem->level = h->level;
+            ctx->root->docFlags |= DocFlagHeading;
             break;
         }
 
@@ -231,6 +277,11 @@ static int enterBlockCallback(MD_BLOCKTYPE type, void* detail, void* userdata) {
             elem = std::make_shared<Element>(ElementType::CodeBlock);
             if (code->lang.text && code->lang.size > 0) {
                 elem->language = std::string(code->lang.text, code->lang.size);
+                if (_stricmp(elem->language.c_str(), "plantuml") == 0 ||
+                    _stricmp(elem->language.c_str(), "puml") == 0 ||
+                    _stricmp(elem->language.c_str(), "pu") == 0) {
+                    ctx->root->docFlags |= DocFlagPlantUml;
+                }
             }
             break;
         }
@@ -241,6 +292,7 @@ static int enterBlockCallback(MD_BLOCKTYPE type, void* detail, void* userdata) {
             ctx->nestPushed.push_back(treeDepth(ctx->current()) < kMaxBlockNesting);
             if (!ctx->nestPushed.back()) return 0;
             elem = std::make_shared<Element>(ElementType::BlockQuote);
+            ctx->root->docFlags |= DocFlagBlockQuote;
             break;
 
         case MD_BLOCK_UL:
@@ -282,6 +334,7 @@ static int enterBlockCallback(MD_BLOCKTYPE type, void* detail, void* userdata) {
             elem = std::make_shared<Element>(ElementType::Table);
             auto* table = static_cast<MD_BLOCK_TABLE_DETAIL*>(detail);
             elem->col_count = (int)table->col_count;
+            ctx->root->docFlags |= DocFlagTable;
             break;
         }
 
@@ -304,6 +357,7 @@ static int enterBlockCallback(MD_BLOCKTYPE type, void* detail, void* userdata) {
 
         case MD_BLOCK_HTML:
             elem = std::make_shared<Element>(ElementType::HtmlBlock);
+            ctx->root->docFlags |= DocFlagHtmlBlock;
             break;
 
         default:
@@ -320,6 +374,7 @@ static int leaveBlockCallback(MD_BLOCKTYPE type, void* /*detail*/, void* userdat
     auto* ctx = static_cast<ParserContext*>(userdata);
     flushPendingHtml(ctx);
     ctx->flushText();
+    ctx->readOpenTable();
     // An unclosed <sub> or <ins> ends with its block, as in a browser
     ctx->closeHtmlSpans();
     ctx->htmlSpans.clear();
@@ -341,8 +396,12 @@ static int leaveBlockCallback(MD_BLOCKTYPE type, void* /*detail*/, void* userdat
             // Parse HTML content and convert to elements
             Element* htmlBlock = ctx->current();
             if (htmlBlock && htmlBlock->type == ElementType::HtmlBlock && !htmlBlock->text.empty()) {
-                parseHtmlIntoElements(htmlBlock->text, htmlBlock);
-                htmlBlock->text.clear(); // Clear raw HTML after parsing
+                if (leavesTableOpen(htmlBlock->text)) {
+                    ctx->openTable = htmlBlock;  // read with what follows it
+                } else {
+                    parseHtmlIntoElements(htmlBlock->text, htmlBlock);
+                    htmlBlock->text.clear(); // Clear raw HTML after parsing
+                }
             }
             ctx->popElement();
             break;
@@ -375,10 +434,12 @@ static int enterSpanCallback(MD_SPANTYPE type, void* detail, void* userdata) {
 
         case MD_SPAN_LATEXMATH:
             elem = std::make_shared<Element>(ElementType::MathInline);
+            ctx->root->docFlags |= DocFlagMathInline;
             break;
 
         case MD_SPAN_LATEXMATH_DISPLAY:
             elem = std::make_shared<Element>(ElementType::MathDisplay);
+            ctx->root->docFlags |= DocFlagMathDisplay;
             break;
 
         case MD_SPAN_A: {
@@ -396,6 +457,7 @@ static int enterSpanCallback(MD_SPANTYPE type, void* detail, void* userdata) {
         case MD_SPAN_IMG: {
             auto* img = static_cast<MD_SPAN_IMG_DETAIL*>(detail);
             elem = std::make_shared<Element>(ElementType::Image);
+            ctx->root->docFlags |= DocFlagImage;
             if (img->src.text && img->src.size > 0) {
                 elem->url = std::string(img->src.text, img->src.size);
             }
@@ -653,6 +715,24 @@ static void flushPendingHtml(ParserContext* ctx) {
     inlineHtml(ctx, html.data(), (MD_SIZE)html.size());
 }
 
+// Whether the character at `text` follows an odd run of backslashes in the
+// source, so the last of them escapes it
+static bool escapedInSource(const ParserContext* ctx, const MD_CHAR* text) {
+    if (!ctx->inputStart) return false;
+    const auto start = reinterpret_cast<uintptr_t>(ctx->inputStart);
+    const auto at = reinterpret_cast<uintptr_t>(text);
+    if (at < start || at - start >= ctx->inputLength) return false;
+    size_t slashes = 0;
+    for (size_t p = at - start; p > 0 && ctx->inputStart[p - 1] == '\\'; --p) ++slashes;
+    return slashes % 2 == 1;
+}
+
+// An escaped ~, = or ^ stands in as a control byte while the extension
+// pass runs; restoreEscapedSigns puts the sign back
+static char escapedSignStandIn(char sign) {
+    return sign == '~' ? '\x02' : sign == '=' ? '\x03' : sign == '^' ? '\x04' : '\0';
+}
+
 static int textCallback(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* userdata) {
     auto* ctx = static_cast<ParserContext*>(userdata);
 
@@ -691,6 +771,18 @@ static int textCallback(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, voi
             inlineHtml(ctx, text, size);
             break;
         case MD_TEXT_NORMAL:
+            // md4c hands an escaped character over alone, past its
+            // backslash. An escaped ~, = or ^ waits as a stand-in the
+            // extension pass does not read, so \~~**x**~~ stays text
+            if (size == 1 && escapedInSource(ctx, text)) {
+                if (char standIn = escapedSignStandIn(*text)) {
+                    ctx->addText(&standIn, 1);
+                    ctx->escapedSigns = true;
+                    break;
+                }
+            }
+            ctx->addText(text, size);
+            break;
         case MD_TEXT_CODE:
             ctx->addText(text, size);
             break;
@@ -758,8 +850,8 @@ static int textCallback(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, voi
 //
 // md4c has no extension hooks for these Obsidian/Typora spans, so a pass
 // over the finished tree splits Text nodes, keeping intervening inline
-// math opaque, then splits each new span's content the same way. Code
-// spans, code blocks, and Mermaid sources are never touched.
+// math and spans opaque, then splits each new span's content the same
+// way. Code spans, code blocks, and Mermaid sources are never touched.
 
 namespace {
 
@@ -809,6 +901,34 @@ static bool isRangeTilde(const std::string& text, size_t i) {
     return rangeEnd(codePointBefore(text, i)) && rangeEnd(codePointAt(text, i + 1));
 }
 
+// Whitespace as md4c reads it: ASCII blanks and Unicode spaces (Zs). Either
+// end of the text counts as blank; an opaque part (\x01) does not.
+static bool isBlank(uint32_t c) {
+    return c == 0 || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' ||
+           c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F ||
+           c == 0x205F || c == 0x3000;
+}
+
+// == is two signs alone, so a === b is no delimiter
+static bool isEqualsPair(const std::string& text, size_t i) {
+    return text.compare(i, 2, "==") == 0 && (i == 0 || text[i - 1] != '=') &&
+           (i + 2 >= text.size() || text[i + 2] != '=');
+}
+
+// ~~ and == open before a non-blank and close after one, the rule md4c
+// gives its own ~~ (left to this pass for ~sub~'s sake). So x ~~ y and
+// `a` == `b` stay text, while ~~**bold**~~ pairs around the opaque part.
+// This finds the first ~~ or == at or after `from` that can close; a run
+// of the sign that cannot is passed whole.
+static size_t findCloser(const std::string& text, size_t from, char sign) {
+    const char pair[] = {sign, sign, '\0'};
+    for (size_t at = text.find(pair, from); at != std::string::npos; at = text.find(pair, at)) {
+        if ((sign != '=' || isEqualsPair(text, at)) && !isBlank(codePointBefore(text, at))) return at;
+        while (at < text.size() && text[at] == sign) at++;
+    }
+    return std::string::npos;
+}
+
 static bool findExtensionSpan(const std::string& text, size_t from, ExtensionMatch& match);
 
 // True when scanning text[from, end) the way splitInlineExtensions will
@@ -828,14 +948,15 @@ static bool spanClosesAt(const std::string& text, size_t from, size_t end) {
 static bool findExtensionSpan(const std::string& text, size_t from, ExtensionMatch& match) {
     for (size_t i = from; i < text.size(); i++) {
         char c = text[i];
-        if (c == '=' && i + 1 < text.size() && text[i + 1] == '=') {
-            size_t close = text.find("==", i + 2);
-            if (close != std::string::npos && close > i + 2) {
+        if (c == '=' && isEqualsPair(text, i) && !isBlank(codePointAt(text, i + 2))) {
+            size_t close = findCloser(text, i + 2, '=');
+            if (close != std::string::npos) {
                 match = {i, close - (i + 2), 2, ElementType::Highlight};
                 return true;
             }
         } else if (c == '~' && i + 1 < text.size() && text[i + 1] == '~') {
-            size_t close = text.find("~~", i + 2);
+            size_t close = isBlank(codePointAt(text, i + 2)) ? std::string::npos
+                                                             : findCloser(text, i + 2, '~');
             if (close != std::string::npos && close > i + 2) {
                 // ~~a ~b~~~: a subscript inside closes on the first tilde
                 // of the run and the strikethrough takes the last two
@@ -884,11 +1005,28 @@ static ElementPtr makeTextElement(std::string text, Element* parent) {
 // GitHub alerts: a blockquote whose first line is exactly [!NOTE], [!TIP],
 // [!IMPORTANT], [!WARNING] or [!CAUTION] renders as a styled callout.
 // The marker must be alone on its line, matching github.com behavior.
-static void detectGitHubAlerts(const ElementPtr& parent) {
+static void detectGitHubAlerts(const ElementPtr& parent, bool inHtml = false) {
+    // Markdown keeps a quote in these; an HTML block may nest one in
+    // anything it has (a <p>, an <a>), so all of it is looked through
+    if (!inHtml) {
+        switch (parent->type) {
+            case ElementType::Document:
+            case ElementType::BlockQuote:
+            case ElementType::List:
+            case ElementType::ListItem:
+            case ElementType::Footnotes:
+            case ElementType::FootnoteDefinition:
+            case ElementType::HtmlBlock:
+                break;
+            default:
+                return;
+        }
+    }
     static const char* MARKERS[] = {"[!note]", "[!tip]", "[!important]", "[!warning]", "[!caution]"};
 
+    const bool html = inHtml || parent->type == ElementType::HtmlBlock;
     for (auto& child : parent->children) {
-        detectGitHubAlerts(child);
+        detectGitHubAlerts(child, html);
     }
 
     if (parent->type != ElementType::BlockQuote || parent->children.empty()) return;
@@ -932,12 +1070,44 @@ static bool isInlineHtmlSpan(ElementType type) {
            type == ElementType::Highlight;
 }
 
+// What a run of text the extension pass reads may hold besides text, each
+// part opaque: math, inline HTML spans, and md4c's own spans, so a span
+// wraps them as GitHub's ~~ does (~~**bold**~~, ==[a link](x)==,
+// ~~`code`~~). Line breaks end a run.
+static bool joinsRun(ElementType type) {
+    switch (type) {
+        case ElementType::Text:
+        case ElementType::MathInline:
+        case ElementType::Emphasis:
+        case ElementType::Strong:
+        case ElementType::Link:
+        case ElementType::Code:
+        case ElementType::Image:
+        case ElementType::FootnoteReference:
+        case ElementType::Anchor:
+        case ElementType::Ruby:
+            return true;
+        default:
+            return isInlineHtmlSpan(type);
+    }
+}
+
+// How many levels of elements sit below elem
+static size_t heightOf(const Element* elem) {
+    size_t most = 0;
+    for (const auto& child : elem->children) most = std::max(most, 1 + heightOf(child.get()));
+    return most;
+}
+
 // Adjacent siblings [begin, end) read as one string: text as itself, any
-// other part (math, an inline HTML span) as one opaque \x01. append()
-// hands out pieces of that string in order, moving opaque parts whole.
+// other part (math, an inline HTML or Markdown span) as one opaque \x01.
+// append() hands out pieces of that string in order, moving opaque parts
+// whole.
 class SiblingRun {
 public:
-    SiblingRun(const ElementPtr& parent, size_t begin, size_t end)
+    // breaksAsSpaces: a soft line break reads as the space it stands for
+    // (a citation may run onto the next line), still moved whole
+    SiblingRun(const ElementPtr& parent, size_t begin, size_t end, bool breaksAsSpaces = false)
         : parent_(parent), begin_(begin) {
         if (end == begin + 1 && parent->children[begin]->type == ElementType::Text) {
             single_ = &parent->children[begin]->text;  // the usual case: no copy
@@ -947,6 +1117,7 @@ public:
         for (size_t j = begin; j < end; ++j) {
             const auto& part = parent->children[j];
             if (part->type == ElementType::Text) combined_ += part->text;
+            else if (breaksAsSpaces && part->type == ElementType::SoftBreak) combined_ += ' ';
             else combined_ += '\x01';
             offsets_.push_back(combined_.size());
         }
@@ -976,6 +1147,19 @@ public:
         }
     }
 
+    // The most levels an opaque part in [start, end) holds below itself
+    size_t heightWithin(size_t start, size_t end) const {
+        if (single_) return 0;
+        size_t most = 0;
+        // From the part holding `start`: offsets_ ascend from 0
+        size_t k = std::upper_bound(offsets_.begin(), offsets_.end(), start) - offsets_.begin() - 1;
+        for (; k + 1 < offsets_.size() && offsets_[k] < end; ++k) {
+            const auto& part = parent_->children[begin_ + k];
+            if (part->type != ElementType::Text) most = std::max(most, heightOf(part.get()));
+        }
+        return most;
+    }
+
 private:
     const ElementPtr& parent_;
     size_t begin_;
@@ -985,67 +1169,113 @@ private:
     size_t partIndex_ = 0;
 };
 
-static void splitInlineExtensions(const ElementPtr& parent) {
+// partsSplit: parent is a span this pass just made, whose opaque parts
+// were split before they moved into it
+static void splitInlineExtensions(const ElementPtr& parent, bool partsSplit = false) {
     if (parent->type == ElementType::Code ||
         parent->type == ElementType::CodeBlock ||
         parent->type == ElementType::MermaidDiagram) {
         return;
     }
 
-    // TeX and inline HTML spans are opaque atoms between text nodes:
-    // ==before $x$ after== wraps the equation without interpreting
-    // delimiters inside it. Markdown wrappers and block boundaries keep
-    // their existing scope.
-    auto inRun = [](ElementType type) {
-        return type == ElementType::Text || type == ElementType::MathInline || isInlineHtmlSpan(type);
-    };
+    // TeX, inline HTML spans and md4c's spans are opaque atoms between text
+    // nodes: ==before $x$ after== wraps the equation without interpreting
+    // delimiters inside it, and ~~**bold**~~ wraps the bold. Line breaks
+    // and block boundaries end a run.
     std::vector<ElementPtr> rebuilt;
     bool changed = false;
+    auto ensureRebuilt = [&](size_t upto) {
+        if (!changed) {
+            changed = true;
+            rebuilt.reserve(parent->children.size());
+            rebuilt.insert(rebuilt.end(), parent->children.begin(), parent->children.begin() + upto);
+        }
+    };
+    size_t depth = SIZE_MAX;  // parent's, once a span is found
     for (size_t i = 0; i < parent->children.size();) {
-        auto child = parent->children[i];
-        if (!inRun(child->type)) {
+        const auto& child = parent->children[i];
+        if (!joinsRun(child->type)) {
             splitInlineExtensions(child);
-            rebuilt.push_back(child);
+            if (changed) rebuilt.push_back(child);
             ++i;
             continue;
         }
         size_t begin = i;
-        while (i < parent->children.size() && inRun(parent->children[i]->type)) {
-            // A span's own text is split first, then it moves whole
-            if (isInlineHtmlSpan(parent->children[i]->type)) splitInlineExtensions(parent->children[i]);
+        while (i < parent->children.size() && joinsRun(parent->children[i]->type)) {
+            // A part's own text is split first, then it moves whole
+            if (!partsSplit && parent->children[i]->type != ElementType::Text) {
+                splitInlineExtensions(parent->children[i]);
+            }
             ++i;
         }
         if (i == begin + 1 && child->type != ElementType::Text) {
-            rebuilt.push_back(child);
+            if (changed) rebuilt.push_back(child);
+            continue;
+        }
+        // Most runs hold no sign at all: they stay as they are, unread
+        bool signs = false;
+        for (size_t j = begin; j < i && !signs; ++j) {
+            const auto& part = parent->children[j];
+            signs = part->type == ElementType::Text && part->text.find_first_of("~=^") != std::string::npos;
+        }
+        if (!signs) {
+            if (changed) rebuilt.insert(rebuilt.end(), parent->children.begin() + begin, parent->children.begin() + i);
             continue;
         }
         SiblingRun run(parent, begin, i);
         const std::string& text = run.text();
-        size_t cursor = 0;
+        size_t cursor = 0;  // end of the text handed out so far
+        size_t from = 0;    // where the next span is looked for
         ExtensionMatch m;
         bool any = false;
-        while (findExtensionSpan(text, cursor, m)) {
-            any = true;
+        while (findExtensionSpan(text, from, m)) {
+            const size_t contentStart = m.start + m.delimLen;
+            const size_t contentEnd = contentStart + m.contentLen;
+            // A span puts all it wraps a level deeper. Past kMaxNesting it
+            // adds none, as md4c's spans do, and its delimiters stay text:
+            // ~~**a ~~**a ... b**~~ b**~~ would otherwise double the depth
+            if (depth == SIZE_MAX) depth = treeDepth(parent.get());
+            if (depth + 1 + run.heightWithin(contentStart, contentEnd) > kMaxNesting) {
+                from = m.start + 1;
+                continue;
+            }
+            if (!any) {
+                any = true;
+                ensureRebuilt(begin);
+            }
             run.append(cursor, m.start, parent, rebuilt);
             auto span = std::make_shared<Element>(m.type);
             span->parent = parent.get();
-            run.append(m.start + m.delimLen, m.start + m.delimLen + m.contentLen,
-                       span, span->children);
-            // Spans nest: ~~struck x^2^~~, ==mark H~2~O==. A span's content
+            run.append(contentStart, contentEnd, span, span->children);
+            // Spans nest: ~~struck x^2^~~, ==mark H~2~O==. A span's text
             // holds none of its own delimiter, so this ends within four levels
-            splitInlineExtensions(span);
+            splitInlineExtensions(span, true);
             rebuilt.push_back(std::move(span));
-            cursor = m.start + m.delimLen + m.contentLen + m.delimLen;
+            cursor = from = contentEnd + m.delimLen;
         }
         if (!any) {
-            rebuilt.insert(rebuilt.end(), parent->children.begin() + begin,
-                           parent->children.begin() + i);
+            if (changed) {
+                rebuilt.insert(rebuilt.end(), parent->children.begin() + begin,
+                               parent->children.begin() + i);
+            }
             continue;
         }
-        changed = true;
         run.append(cursor, text.size(), parent, rebuilt);
     }
     if (changed) parent->children = std::move(rebuilt);
+}
+
+// Once the extension pass is done, each escaped sign's stand-in is the
+// sign again, for the passes after it and the page
+static void restoreEscapedSigns(const ElementPtr& elem) {
+    if (elem->type == ElementType::Text) {
+        for (char& c : elem->text) {
+            if (c == '\x02') c = '~';
+            else if (c == '\x03') c = '=';
+            else if (c == '\x04') c = '^';
+        }
+    }
+    for (const auto& child : elem->children) restoreEscapedSigns(child);
 }
 
 // Obsidian [[wiki links]]: [[Target]] and [[Target|shown text]] become
@@ -1064,21 +1294,33 @@ static void splitWikiLinks(const ElementPtr& parent) {
     auto inRun = [](ElementType type) { return type == ElementType::Text || isInlineHtmlSpan(type); };
     std::vector<ElementPtr> rebuilt;
     bool changed = false;
+    auto ensureRebuilt = [&](size_t upto) {
+        if (!changed) {
+            changed = true;
+            rebuilt.reserve(parent->children.size());
+            rebuilt.insert(rebuilt.end(), parent->children.begin(), parent->children.begin() + upto);
+        }
+    };
     for (size_t i = 0; i < parent->children.size();) {
-        auto child = parent->children[i];
+        const auto& child = parent->children[i];
         if (!inRun(child->type)) {
             splitWikiLinks(child);
-            rebuilt.push_back(child);
+            if (changed) rebuilt.push_back(child);
             ++i;
             continue;
         }
         size_t begin = i;
+        bool hasBracket = false;
         while (i < parent->children.size() && inRun(parent->children[i]->type)) {
-            if (parent->children[i]->type != ElementType::Text) splitWikiLinks(parent->children[i]);
+            const auto& part = parent->children[i];
+            if (part->type != ElementType::Text) splitWikiLinks(part);
+            else if (!hasBracket && part->text.find('[') != std::string::npos) hasBracket = true;
             ++i;
         }
-        if (i == begin + 1 && child->type != ElementType::Text) {
-            rebuilt.push_back(child);
+        if ((i == begin + 1 && child->type != ElementType::Text) || !hasBracket) {
+            if (changed) {
+                rebuilt.insert(rebuilt.end(), parent->children.begin() + begin, parent->children.begin() + i);
+            }
             continue;
         }
 
@@ -1105,7 +1347,10 @@ static void splitWikiLinks(const ElementPtr& parent) {
                 from = open + 2;
                 continue;
             }
-            any = true;
+            if (!any) {
+                any = true;
+                ensureRebuilt(begin);
+            }
             run.append(cursor, open, parent, rebuilt);
             auto link = std::make_shared<Element>(ElementType::Link);
             link->parent = parent.get();
@@ -1116,11 +1361,106 @@ static void splitWikiLinks(const ElementPtr& parent) {
             cursor = from = close + 2;
         }
         if (!any) {
-            rebuilt.insert(rebuilt.end(), parent->children.begin() + begin,
-                           parent->children.begin() + i);
+            if (changed) {
+                rebuilt.insert(rebuilt.end(), parent->children.begin() + begin,
+                               parent->children.begin() + i);
+            }
             continue;
         }
-        changed = true;
+        run.append(cursor, text.size(), parent, rebuilt);
+    }
+    if (changed) parent->children = std::move(rebuilt);
+}
+
+// Citations and cross-references (Scholar, docs/specs/scholar.md): where the
+// finder parseDocument hands over says a run of text cites, those bytes
+// become a Citation or CrossReference holding the Markdown as written;
+// scholar.cpp gives it what it reads as. Runs after the wiki links, so
+// [[a@b]] stays a link, and before file references and emoji shortcodes,
+// which would take @tbl:x.csv or :100: apart.
+static void splitCitations(const ElementPtr& parent, const CitationFinder& find, uint32_t& rootFlags) {
+    switch (parent->type) {
+        case ElementType::Code:
+        case ElementType::CodeBlock:
+        case ElementType::MermaidDiagram:
+        case ElementType::Link:
+        case ElementType::Image:
+        case ElementType::MathInline:
+        case ElementType::MathDisplay:
+        case ElementType::HtmlBlock:
+            return;
+        default:
+            break;
+    }
+    auto inRun = [](ElementType type) {
+        return type == ElementType::Text || type == ElementType::SoftBreak || isInlineHtmlSpan(type);
+    };
+    std::vector<ElementPtr> rebuilt;
+    bool changed = false;
+    auto ensureRebuilt = [&](size_t upto) {
+        if (!changed) {
+            changed = true;
+            rebuilt.reserve(parent->children.size());
+            rebuilt.insert(rebuilt.end(), parent->children.begin(), parent->children.begin() + upto);
+        }
+    };
+    for (size_t i = 0; i < parent->children.size();) {
+        const auto& child = parent->children[i];
+        if (!inRun(child->type)) {
+            splitCitations(child, find, rootFlags);
+            if (changed) rebuilt.push_back(child);
+            ++i;
+            continue;
+        }
+        size_t begin = i;
+        bool hasAt = false;
+        while (i < parent->children.size() && inRun(parent->children[i]->type)) {
+            const auto& part = parent->children[i];
+            if (part->type == ElementType::Text) {
+                if (!hasAt && part->text.find('@') != std::string::npos) hasAt = true;
+            } else if (part->type != ElementType::SoftBreak) {
+                splitCitations(part, find, rootFlags);
+            }
+            ++i;
+        }
+        if (!hasAt) {
+            if (changed) {
+                rebuilt.insert(rebuilt.end(), parent->children.begin() + begin, parent->children.begin() + i);
+            }
+            continue;
+        }
+        SiblingRun run(parent, begin, i, true);
+        const std::string& text = run.text();
+        std::vector<CitationSpan> spans = find(text);
+        size_t cursor = 0;
+        bool any = false;
+        for (const auto& span : spans) {
+            if (span.begin < cursor || span.end <= span.begin || span.end > text.size()) continue;
+            std::string written = text.substr(span.begin, span.end - span.begin);
+            if (written.find('\x01') != std::string::npos) continue;  // spans an element: not ours
+            if (!any) {
+                any = true;
+                ensureRebuilt(begin);
+            }
+            run.append(cursor, span.begin, parent, rebuilt);
+            auto cite = std::make_shared<Element>(span.crossReference ? ElementType::CrossReference
+                                                                       : ElementType::Citation);
+            rootFlags |= span.crossReference ? DocFlagCrossRef : DocFlagCitation;
+            cite->parent = parent.get();
+            cite->text = written;
+            cite->children.push_back(makeTextElement(written, cite.get()));
+            // The parts it spans go with it: their bytes are in its text
+            std::vector<ElementPtr> spanned;
+            run.append(span.begin, span.end, cite, spanned);
+            rebuilt.push_back(std::move(cite));
+            cursor = span.end;
+        }
+        if (!any) {
+            if (changed) {
+                rebuilt.insert(rebuilt.end(), parent->children.begin() + begin, parent->children.begin() + i);
+            }
+            continue;
+        }
         run.append(cursor, text.size(), parent, rebuilt);
     }
     if (changed) parent->children = std::move(rebuilt);
@@ -1374,10 +1714,18 @@ static void splitFileRefs(const ElementPtr& parent) {
 
     std::vector<ElementPtr> rebuilt;
     bool changed = false;
-    for (auto& child : parent->children) {
+    auto ensureRebuilt = [&](size_t upto) {
+        if (!changed) {
+            changed = true;
+            rebuilt.reserve(parent->children.size());
+            rebuilt.insert(rebuilt.end(), parent->children.begin(), parent->children.begin() + upto);
+        }
+    };
+    for (size_t idx = 0; idx < parent->children.size(); ++idx) {
+        const auto& child = parent->children[idx];
         if (child->type != ElementType::Text) {
             splitFileRefs(child);
-            rebuilt.push_back(child);
+            if (changed) rebuilt.push_back(child);
             continue;
         }
 
@@ -1388,6 +1736,12 @@ static void splitFileRefs(const ElementPtr& parent) {
         while (scan < text.size()) {
             size_t dot = text.find('.', scan);
             if (dot == std::string::npos) break;
+            // Fast skip: every known file-ref extension begins with an ASCII
+            // letter (skips sentence-ending periods, decimals, ellipses).
+            if (dot + 2 >= text.size() || !std::isalpha(static_cast<unsigned char>(text[dot + 1]))) {
+                scan = dot + 1;
+                continue;
+            }
             size_t extLength = 0;
             for (const char* extension : kFileRefExtensions) {
                 size_t length = strlen(extension);
@@ -1415,7 +1769,10 @@ static void splitFileRefs(const ElementPtr& parent) {
                 scan = end;
                 continue;
             }
-            any = true;
+            if (!any) {
+                any = true;
+                ensureRebuilt(idx);
+            }
             if (start > cursor) {
                 rebuilt.push_back(makeTextElement(
                     text.substr(cursor, start - cursor), parent.get()));
@@ -1429,10 +1786,9 @@ static void splitFileRefs(const ElementPtr& parent) {
             scan = end;
         }
         if (!any) {
-            rebuilt.push_back(child);
+            if (changed) rebuilt.push_back(child);
             continue;
         }
-        changed = true;
         if (cursor < text.size()) {
             rebuilt.push_back(
                 makeTextElement(text.substr(cursor), parent.get()));
@@ -1443,10 +1799,283 @@ static void splitFileRefs(const ElementPtr& parent) {
 
 } // namespace
 
+// --- pandoc-crossref figures, table captions and equation ids (Scholar,
+// docs/specs/scholar.md). Numbers come later, in document order, from the
+// front matter's words (scholar.cpp) ---
+
+// A copy of an element and everything under it, owned by `parent`
+static ElementPtr cloneElement(const ElementPtr& elem, Element* parent) {
+    auto copy = std::make_shared<Element>(*elem);
+    copy->parent = parent;
+    for (auto& child : copy->children) child = cloneElement(child, copy.get());
+    return copy;
+}
+
+// Text that is nothing but {#prefix:name ...}, maybe with spaces around:
+// the id, else empty. Attributes after the id are pandoc's and ignored
+static std::string attributeId(const std::string& text, const char* prefix) {
+    size_t begin = text.find_first_not_of(" \t\r\n");
+    size_t end = text.find_last_not_of(" \t\r\n");
+    if (begin == std::string::npos || text[begin] != '{' || text[end] != '}') return {};
+    std::string inner = text.substr(begin + 1, end - begin - 1);
+    const std::string head = std::string("#") + prefix + ":";
+    if (inner.compare(0, head.size(), head) != 0) return {};
+    size_t stop = inner.find_first_of(" \t}", 1);
+    std::string id = inner.substr(1, stop == std::string::npos ? std::string::npos : stop - 1);
+    return id.size() > head.size() - 1 ? id : std::string();
+}
+
+// Drops a trailing {#prefix:name} from the end of the last text child;
+// returns the id, else empty
+static std::string takeTrailingId(const ElementPtr& block, const char* prefix) {
+    for (size_t i = block->children.size(); i-- > 0;) {
+        auto& last = block->children[i];
+        if (last->type == ElementType::SoftBreak) continue;
+        if (last->type != ElementType::Text) return {};
+        size_t open = last->text.rfind('{');
+        if (open == std::string::npos) return {};
+        std::string id = attributeId(last->text.substr(open), prefix);
+        if (id.empty()) return {};
+        last->text.erase(open);
+        while (!last->text.empty() && (last->text.back() == ' ' || last->text.back() == '\t')) last->text.pop_back();
+        if (last->text.empty()) block->children.erase(block->children.begin() + i);
+        return id;
+    }
+    return {};
+}
+
+// "Table: caption" or ": caption" (pandoc), the marker dropped
+static bool takeTableCaption(const ElementPtr& paragraph) {
+    if (paragraph->type != ElementType::Paragraph || paragraph->children.empty()) return false;
+    auto& first = paragraph->children.front();
+    if (first->type != ElementType::Text) return false;
+    std::string& text = first->text;
+    size_t skip = 0;
+    if (text.compare(0, 6, "Table:") == 0) skip = 6;
+    else if (text.size() > 2 && text[0] == ':' && text[1] == ' ') skip = 1;
+    else return false;
+    while (skip < text.size() && text[skip] == ' ') ++skip;
+    text.erase(0, skip);
+    if (text.empty()) paragraph->children.erase(paragraph->children.begin());
+    return true;
+}
+
+static bool startsTableCaption(const ElementPtr& block) {
+    if (block->type != ElementType::Paragraph || block->children.empty()) return false;
+    const auto& first = block->children.front();
+    return first->type == ElementType::Text &&
+           (first->text.compare(0, 6, "Table:") == 0 ||
+            (first->text.size() > 2 && first->text[0] == ':' && first->text[1] == ' '));
+}
+
+static ElementPtr makeCaption(const ElementPtr& paragraph, Element* parent) {
+    auto caption = std::make_shared<Element>(ElementType::Caption);
+    caption->parent = parent;
+    caption->sourceOffset = paragraph->sourceOffset;
+    caption->children = std::move(paragraph->children);
+    for (auto& child : caption->children) child->parent = caption.get();
+    return caption;
+}
+
+// pandoc's heading attributes, # Methods {#sec:methods .unnumbered}: the id
+// goes to title, where a link finds it before the heading's slug, and {-}
+// or .unnumbered keep the heading out of the section numbers. Text that is
+// not all attributes ({a, b}) stays
+static void takeHeadingAttributes(const ElementPtr& heading) {
+    if (heading->children.empty() || heading->children.back()->type != ElementType::Text) return;
+    std::string& text = heading->children.back()->text;
+    size_t end = text.find_last_not_of(" \t");
+    if (end == std::string::npos || text[end] != '}') return;
+    size_t open = text.rfind('{', end);
+    if (open == std::string::npos) return;
+    std::string id;
+    bool unnumbered = false;
+    size_t at = open + 1;
+    while (at < end) {
+        while (at < end && text[at] == ' ') ++at;
+        size_t stop = text.find(' ', at);
+        if (stop == std::string::npos || stop > end) stop = end;
+        const std::string token = text.substr(at, stop - at);
+        at = stop;
+        if (token.empty()) continue;
+        if (token == "-" || token == ".unnumbered") unnumbered = true;
+        else if (token[0] == '#' && token.size() > 1) id = token.substr(1);
+        else if (token[0] == '.' && token.size() > 1) continue;
+        else if (token.find('=') != std::string::npos && token[0] != '=') continue;
+        else return;  // not attributes
+    }
+    if (id.empty() && !unnumbered) return;
+    text.erase(open);
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t')) text.pop_back();
+    if (text.empty()) heading->children.pop_back();
+    heading->title = id;
+    if (unnumbered) heading->language = "unnumbered";
+}
+
+static void attachCaptions(const ElementPtr& parent, uint32_t& rootFlags) {
+    switch (parent->type) {
+        case ElementType::Document:
+        case ElementType::BlockQuote:
+        case ElementType::List:
+        case ElementType::ListItem:
+        case ElementType::Footnotes:
+        case ElementType::FootnoteDefinition:
+            break;
+        default:
+            return;
+    }
+    std::vector<ElementPtr> rebuilt;
+    bool changed = false;
+    auto& kids = parent->children;
+    auto ensureRebuilt = [&](size_t upto) {
+        if (!changed) {
+            changed = true;
+            rebuilt.reserve(kids.size());
+            rebuilt.insert(rebuilt.end(), kids.begin(), kids.begin() + upto);
+        }
+    };
+    const bool checkMath = (rootFlags & (DocFlagMathDisplay | DocFlagHtmlBlock)) != 0;
+    const bool checkImage = (rootFlags & (DocFlagImage | DocFlagHtmlBlock)) != 0;
+    const bool checkTable = (rootFlags & (DocFlagTable | DocFlagHtmlBlock)) != 0;
+    for (size_t i = 0; i < kids.size(); ++i) {
+        const ElementPtr& child = kids[i];
+        attachCaptions(child, rootFlags);
+        if (child->type == ElementType::Heading) takeHeadingAttributes(child);
+        // $$...$$ {#eq:id}: the id names the equation
+        if (checkMath && child->type == ElementType::Paragraph && child->children.size() > 1) {
+            for (size_t k = 0; k + 1 < child->children.size(); ++k) {
+                if (child->children[k]->type != ElementType::MathDisplay) continue;
+                size_t next = k + 1;
+                while (next < child->children.size() && child->children[next]->type == ElementType::SoftBreak) ++next;
+                if (next >= child->children.size() || child->children[next]->type != ElementType::Text) continue;
+                std::string id = attributeId(child->children[next]->text, "eq");
+                if (id.empty()) continue;
+                child->children[k]->title = id;
+                child->children.erase(child->children.begin() + k + 1, child->children.begin() + next + 1);
+            }
+        }
+        // ![caption](image){#fig:id}, alone in its paragraph
+        if (checkImage && child->type == ElementType::Paragraph && child->children.size() >= 2) {
+            bool hasImg = false;
+            for (const auto& part : child->children) {
+                if (part->type == ElementType::Image) { hasImg = true; break; }
+            }
+            if (hasImg) {
+                std::vector<ElementPtr> parts;
+                for (const auto& part : child->children) {
+                    if (part->type == ElementType::SoftBreak) continue;
+                    if (part->type == ElementType::Text && part->text.find_first_not_of(" \t") == std::string::npos) continue;
+                    parts.push_back(part);
+                }
+                std::string id = parts.size() == 2 && parts[0]->type == ElementType::Image &&
+                                         parts[1]->type == ElementType::Text
+                                     ? attributeId(parts[1]->text, "fig")
+                                     : std::string();
+                if (!id.empty()) {
+                    ensureRebuilt(i);
+                    auto figure = std::make_shared<Element>(ElementType::Figure);
+                    figure->parent = parent.get();
+                    figure->language = "fig";
+                    figure->title = id;
+                    figure->sourceOffset = child->sourceOffset;
+                    child->children = {parts[0]};
+                    child->parent = figure.get();
+                    auto caption = std::make_shared<Element>(ElementType::Caption);
+                    caption->parent = figure.get();
+                    for (const auto& alt : parts[0]->children) caption->children.push_back(cloneElement(alt, caption.get()));
+                    figure->children = {child, caption};
+                    rebuilt.push_back(figure);
+                    rootFlags |= DocFlagFigure;
+                    continue;
+                }
+            }
+        }
+        // A table with a caption paragraph right before or after it
+        if (checkTable) {
+            const bool captionFirst = startsTableCaption(child) && i + 1 < kids.size() &&
+                                      kids[i + 1]->type == ElementType::Table;
+            const bool captionAfter = child->type == ElementType::Table && i + 1 < kids.size() &&
+                                      startsTableCaption(kids[i + 1]);
+            if (captionFirst || captionAfter) {
+                ensureRebuilt(i);
+                const ElementPtr& paragraph = captionFirst ? child : kids[i + 1];
+                const ElementPtr& table = captionFirst ? kids[i + 1] : child;
+                auto figure = std::make_shared<Element>(ElementType::Figure);
+                figure->parent = parent.get();
+                figure->language = "tbl";
+                takeTableCaption(paragraph);
+                figure->title = takeTrailingId(paragraph, "tbl");
+                auto caption = makeCaption(paragraph, figure.get());
+                table->parent = figure.get();
+                if (captionFirst) figure->children = {caption, table};
+                else figure->children = {table, caption};
+                figure->sourceOffset = captionFirst ? paragraph->sourceOffset : table->sourceOffset;
+                rebuilt.push_back(figure);
+                rootFlags |= DocFlagFigure;
+                ++i;
+                continue;
+            }
+        }
+        if (changed) rebuilt.push_back(child);
+    }
+    if (changed) parent->children = std::move(rebuilt);
+}
+
 MarkdownParser::MarkdownParser() = default;
 MarkdownParser::~MarkdownParser() = default;
 
-static ParseResult parseCore(const std::string& markdown, FootnoteData* notes) {
+// Fast single-pass byte probe over raw markdown so post-parse AST walks skip
+// completely when their trigger characters never appear in the document.
+struct RawSyntaxHints {
+    bool hasInlineExt = false;  // '~', '=', '^'
+    bool hasWiki = false;       // "[["
+    bool hasAt = false;         // '@'
+    bool hasDotAlpha = false;   // '.' followed by ASCII letter (potential file ref)
+    bool hasColon = false;      // ':'
+};
+
+static RawSyntaxHints scanRawSyntaxHints(const std::string& markdown) {
+    RawSyntaxHints h;
+    const char* p = markdown.data();
+    const size_t n = markdown.size();
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char c = static_cast<unsigned char>(p[i]);
+        switch (c) {
+            case '~':
+            case '=':
+            case '^':
+                h.hasInlineExt = true;
+                break;
+            case '[':
+                // "[[", and the two that read as it once md4c is through:
+                // an escaped second bracket and a tag that leaves no element
+                if (i + 1 < n && (p[i + 1] == '[' || p[i + 1] == '\\' || p[i + 1] == '<')) h.hasWiki = true;
+                break;
+            case '@':
+                h.hasAt = true;
+                break;
+            case '.':
+                if (i + 2 < n && (std::isalpha(static_cast<unsigned char>(p[i + 1])) || p[i + 1] == '<')) h.hasDotAlpha = true;
+                break;
+            case '&':
+                // A numbered character reference can be any of the signs
+                // above once an HTML block's text is decoded
+                if (i + 1 < n && p[i + 1] == '#') {
+                    h.hasInlineExt = h.hasWiki = h.hasAt = h.hasDotAlpha = h.hasColon = true;
+                }
+                break;
+            case ':':
+                h.hasColon = true;
+                break;
+            default:
+                break;
+        }
+    }
+    return h;
+}
+
+static ParseResult parseCore(const std::string& markdown, FootnoteData* notes,
+                             const CitationFinder& citations) {
     ParseResult result;
 
     auto startTime = std::chrono::high_resolution_clock::now();
@@ -1455,6 +2084,7 @@ static ParseResult parseCore(const std::string& markdown, FootnoteData* notes) {
     ctx.inputStart = markdown.c_str();
     ctx.inputLength = markdown.size();
     ctx.notes = notes;
+    ctx.root->docFlags = DocFlagTracked;
 
     MD_PARSER parser = {
         0, // abi_version
@@ -1494,21 +2124,34 @@ static ParseResult parseCore(const std::string& markdown, FootnoteData* notes) {
     }
 
     ctx.flushText();
-    splitInlineExtensions(ctx.root);
-    splitWikiLinks(ctx.root);
-    splitFileRefs(ctx.root);
-    splitEmojiShortcodes(ctx.root);
-    detectGitHubAlerts(ctx.root);
+    const RawSyntaxHints hints = scanRawSyntaxHints(markdown);
+    if (hints.hasInlineExt || ctx.escapedSigns) splitInlineExtensions(ctx.root);
+    if (ctx.escapedSigns) restoreEscapedSigns(ctx.root);
+    if (hints.hasWiki) splitWikiLinks(ctx.root);
+    if (citations && hints.hasAt) splitCitations(ctx.root, citations, ctx.root->docFlags);
+    if (hints.hasDotAlpha) splitFileRefs(ctx.root);
+    if (hints.hasColon) splitEmojiShortcodes(ctx.root);
+    if (ctx.root->docFlags & (DocFlagBlockQuote | DocFlagHtmlBlock)) detectGitHubAlerts(ctx.root);
+    if (ctx.root->docFlags & (DocFlagHeading | DocFlagTable | DocFlagImage | DocFlagMathDisplay | DocFlagHtmlBlock)) {
+        attachCaptions(ctx.root, ctx.root->docFlags);
+    }
     result.root = ctx.root;
     result.success = true;
     return result;
 }
 
 ParseResult MarkdownParser::parse(const std::string& markdown) {
+    // Fast path: when no "[^" sequence appears anywhere in the document, skip
+    // copying the full source string and per-line footnote scanning completely.
+    if (markdown.find("[^") == std::string::npos) {
+        return parseCore(markdown, nullptr, m_citations);
+    }
     auto notes = extractFootnotes(markdown);
-    auto result = parseCore(notes.source, &notes);
+    auto result = parseCore(notes.source, &notes, m_citations);
     if (result.success) appendFootnotes(result.root, notes, [&](const std::string& body) {
-        return parseCore(body, nullptr); // Nested footnote references stay literal.
+        auto sub = parseCore(body, nullptr, m_citations); // Nested footnote references stay literal.
+        if (sub.success && sub.root && result.root) result.root->docFlags |= sub.root->docFlags;
+        return sub;
     });
     return result;
 }
@@ -1646,10 +2289,13 @@ static HtmlTag parseTag(const std::string& tagStr) {
         tag.isSelfClosing = true;
     }
 
-    // Extract common attributes
-    tag.href = extractAttribute(tagStr, "href");
-    tag.title = extractAttribute(tagStr, "title");
-    tag.id = extractAttribute(tagStr, "id");
+    // Extract common attributes, of a tag that has any: a table is
+    // hundreds of bare <tr> and <td>
+    if (tagStr.find('=') != std::string::npos) {
+        tag.href = extractAttribute(tagStr, "href");
+        tag.title = extractAttribute(tagStr, "title");
+        tag.id = extractAttribute(tagStr, "id");
+    }
 
     return tag;
 }
@@ -1661,6 +2307,8 @@ static bool isHtmlBlockLevel(ElementType type) {
         case ElementType::Paragraph: case ElementType::Heading: case ElementType::List:
         case ElementType::ListItem: case ElementType::CodeBlock: case ElementType::BlockQuote:
         case ElementType::HorizontalRule: case ElementType::HardBreak:
+        case ElementType::Table: case ElementType::TableRow: case ElementType::TableCell:
+        case ElementType::Caption:
             return true;
         default:
             return false;
@@ -1762,6 +2410,206 @@ static bool htmlTagNests(const std::string& name, bool& block) {
     return false;
 }
 
+// Runs of spaces and line breaks read as one space, as in a browser. Kept
+// as written, the line breaks of an HTML block made lines its layout never
+// counted: they overlapped each other and the block after them (#325).
+static void collapseSpace(std::string& text) {
+    size_t out = 0;
+    bool space = false;
+    for (char c : text) {
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f') {
+            space = true;
+            continue;
+        }
+        if (space && out > 0) text[out++] = ' ';
+        space = false;
+        text[out++] = c;
+    }
+    if (space && out > 0) text[out++] = ' ';
+    text.resize(out);
+}
+
+// The character references a table of keys is written with: &lt; &gt;
+// &amp; &quot; &apos; &nbsp; and the numbered ones. Any other stays as
+// written, as in Markdown text.
+static void decodeEntities(std::string& text) {
+    size_t amp = text.find('&');
+    if (amp == std::string::npos) return;
+    static const struct { const char* name; const char* text; } kNamed[] = {
+        {"lt", "<"}, {"gt", ">"}, {"amp", "&"}, {"quot", "\""}, {"apos", "'"}, {"nbsp", "\xC2\xA0"}};
+    std::string out;
+    out.reserve(text.size());
+    size_t pos = 0;
+    for (; amp != std::string::npos; amp = text.find('&', pos)) {
+        out.append(text, pos, amp - pos);
+        pos = amp;
+        const size_t end = text.find(';', amp);
+        std::string decoded;
+        if (end != std::string::npos && end - amp >= 3 && end - amp <= 9) {
+            const std::string name = text.substr(amp + 1, end - amp - 1);
+            if (name[0] == '#') {
+                const bool hex = name.size() > 2 && (name[1] == 'x' || name[1] == 'X');
+                char* stop = nullptr;
+                const unsigned long code = strtoul(name.c_str() + (hex ? 2 : 1), &stop, hex ? 16 : 10);
+                if (stop && !*stop && code >= 0x20 && code <= 0x10FFFF && (code < 0xD800 || code > 0xDFFF)) {
+                    if (code < 0x80) {
+                        decoded += (char)code;
+                    } else if (code < 0x800) {
+                        decoded += (char)(0xC0 | (code >> 6));
+                        decoded += (char)(0x80 | (code & 0x3F));
+                    } else if (code < 0x10000) {
+                        decoded += (char)(0xE0 | (code >> 12));
+                        decoded += (char)(0x80 | ((code >> 6) & 0x3F));
+                        decoded += (char)(0x80 | (code & 0x3F));
+                    } else {
+                        decoded += (char)(0xF0 | (code >> 18));
+                        decoded += (char)(0x80 | ((code >> 12) & 0x3F));
+                        decoded += (char)(0x80 | ((code >> 6) & 0x3F));
+                        decoded += (char)(0x80 | (code & 0x3F));
+                    }
+                }
+            } else {
+                for (const auto& named : kNamed)
+                    if (name == named.name) decoded = named.text;
+            }
+        }
+        if (decoded.empty()) {
+            out += '&';
+            pos = amp + 1;
+        } else {
+            out += decoded;
+            pos = end + 1;
+        }
+    }
+    out.append(text, pos, std::string::npos);
+    text.swap(out);
+}
+
+// Tags Tinta draws no box for, whose content still stands on lines of its
+// own, as in a browser: with line breaks read as spaces, a <summary> would
+// run into the text under it and two <div>s into each other
+static bool isPlainBlockTag(const std::string& name) {
+    static const char* const kTags[] = {"div",    "details", "summary",    "section", "article", "header", "footer",
+                                        "nav",    "aside",   "main",       "figure",  "figcaption", "address", "dl",
+                                        "dt",     "dd",      "center",     "fieldset", "form",   "hgroup"};
+    for (const char* tag : kTags)
+        if (name == tag) return true;
+    return false;
+}
+
+// A block's edge is a line break (level 1) only where a line follows it:
+// at the end of what holds it, or before a block, it would be an empty line
+static void pruneBlockEdges(Element* elem) {
+    auto& kids = elem->children;
+    for (size_t i = 0; i < kids.size();) {
+        if (kids[i]->type == ElementType::HardBreak && kids[i]->level == 1) {
+            const Element* next = i + 1 < kids.size() ? kids[i + 1].get() : nullptr;
+            if (!next || (next->type != ElementType::HardBreak && isHtmlBlockLevel(next->type))) {
+                kids.erase(kids.begin() + (ptrdiff_t)i);
+                continue;
+            }
+        }
+        i++;
+    }
+    for (const auto& kid : kids) pruneBlockEdges(kid.get());
+}
+
+// A cell or caption ends without the line breaks and the space its last
+// block left behind
+static void trimCell(Element* cell) {
+    for (;;) {
+        trimTrailingSpace(cell);
+        if (cell->children.empty() || cell->children.back()->type != ElementType::HardBreak) return;
+        cell->children.pop_back();
+    }
+}
+
+// The tables of an HTML block, once it is read (#325): cells trimmed, the
+// rows of the <tfoot> after the others wherever they were written, and a
+// table with nothing in any cell (<table><tr><td> before a blank line,
+// its content in the Markdown after it) taken out rather than drawn as
+// an empty box
+static void finishHtmlTables(Element* elem) {
+    for (size_t i = 0; i < elem->children.size();) {
+        Element* child = elem->children[i].get();
+        if (child->type != ElementType::Table || child->language != "html") {
+            finishHtmlTables(child);
+            i++;
+            continue;
+        }
+        bool any = false;
+        for (const auto& row : child->children) {
+            if (row->type == ElementType::Caption) {
+                trimCell(row.get());
+                any = any || !row->children.empty();
+                continue;
+            }
+            for (const auto& cell : row->children) {
+                trimCell(cell.get());
+                any = any || !cell->children.empty();
+            }
+        }
+        if (!any) {
+            elem->children.erase(elem->children.begin() + (ptrdiff_t)i);
+            continue;
+        }
+        std::stable_partition(child->children.begin(), child->children.end(), [](const ElementPtr& row) {
+            return !(row->type == ElementType::TableRow && row->level == 2);
+        });
+        for (const auto& row : child->children) row->level = 0;
+        i++;
+    }
+}
+
+// An attribute's value, in quotes or bare (rowspan=2)
+static std::string tagAttribute(const std::string& tag, const char* name) {
+    const size_t length = strlen(name);
+    for (size_t i = 1; i + length < tag.size(); i++) {
+        if (!isspace((unsigned char)tag[i - 1])) continue;
+        size_t k = 0;
+        while (k < length && tolower((unsigned char)tag[i + k]) == name[k]) k++;
+        if (k < length) continue;
+        size_t p = i + length;
+        while (p < tag.size() && isspace((unsigned char)tag[p])) p++;
+        if (p >= tag.size() || tag[p] != '=') continue;
+        p++;
+        while (p < tag.size() && isspace((unsigned char)tag[p])) p++;
+        if (p >= tag.size()) break;
+        if (tag[p] == '"' || tag[p] == '\'') {
+            const size_t end = tag.find(tag[p], p + 1);
+            return end == std::string::npos ? std::string() : tag.substr(p + 1, end - p - 1);
+        }
+        size_t end = p;
+        while (end < tag.size() && !isspace((unsigned char)tag[end]) && tag[end] != '>' && tag[end] != '/') end++;
+        return tag.substr(p, end - p);
+    }
+    return {};
+}
+
+// The number a colspan or rowspan gives; `none` when it gives none
+static int spanAttribute(const std::string& tag, const char* name, int none, int most) {
+    const std::string value = trim(tagAttribute(tag, name));
+    if (value.empty() || !isdigit((unsigned char)value[0])) return none;
+    return (int)std::min<unsigned long>(strtoul(value.c_str(), nullptr, 10), (unsigned long)most);
+}
+
+// A cell's alignment, as a pipe table's column gives it: align="right" or
+// a style with text-align
+static int cellAlignment(const std::string& tag) {
+    std::string value = toLower(trim(tagAttribute(tag, "align")));
+    if (value.empty()) {
+        const std::string style = toLower(tagAttribute(tag, "style"));
+        const size_t at = style.find("text-align");
+        if (at != std::string::npos) {
+            const size_t colon = style.find(':', at);
+            if (colon != std::string::npos) {
+                value = trim(style.substr(colon + 1, style.find(';', colon) - colon - 1));
+            }
+        }
+    }
+    return value == "left" ? 1 : value == "center" ? 2 : value == "right" ? 3 : 0;
+}
+
 void parseHtmlIntoElements(const std::string& html, Element* parent) {
     if (!parent) return;
 
@@ -1786,14 +2634,32 @@ void parseHtmlIntoElements(const std::string& html, Element* parent) {
             return;
         }
         Element* top = elementStack.top();
-        // What the text follows on its line: inline content (a space before
-        // the text stays) that may already end in a space (it is not doubled)
-        bool afterInline = false, afterSpace = false;
-        precedingInline(top, parent, afterInline, afterSpace);
         bool lead = isspace((unsigned char)textBuffer.front()) != 0;
         bool tail = isspace((unsigned char)textBuffer.back()) != 0;
         std::string text = trim(textBuffer);
         textBuffer.clear();
+        bool inPre = false;
+        for (Element* e = top; e && e != parent && !inPre; e = e->parent) inPre = e->type == ElementType::CodeBlock;
+        if (!inPre) collapseSpace(text);
+        decodeEntities(text);
+        if (top->type == ElementType::Table || top->type == ElementType::TableRow) {
+            // Text between a table's cells is no cell's: it goes above the
+            // table, where a browser moves it
+            if (text.empty()) return;
+            Element* table = top->type == ElementType::Table ? top : top->parent;
+            Element* around = table->parent;
+            auto textElem = std::make_shared<Element>(ElementType::Text);
+            textElem->text = text;
+            textElem->parent = around;
+            around->children.insert(std::find_if(around->children.begin(), around->children.end(),
+                                                 [&](const ElementPtr& c) { return c.get() == table; }),
+                                    textElem);
+            return;
+        }
+        // What the text follows on its line: inline content (a space before
+        // the text stays) that may already end in a space (it is not doubled)
+        bool afterInline = false, afterSpace = false;
+        precedingInline(top, parent, afterInline, afterSpace);
         if (text.empty()) {
             if (!(inlineTag && afterInline) || afterSpace) return;
             text = " ";  // the space between two inline elements
@@ -1821,6 +2687,199 @@ void parseHtmlIntoElements(const std::string& html, Element* parent) {
             if (isHtmlBlockLevel(e->type)) trimTrailingSpace(e);
             return;
         }
+    };
+
+    // Tables (#325). A table's rows and cells end where the next one
+    // starts, as HTML lets them be written. A cell takes inline content
+    // only, as a pipe table's does: a block inside it starts a line of its
+    // own, a list's items are marked lines and a table is read as lines.
+    int flatTables = 0;          // open tables read as lines: inside a cell, or too deep
+    int tableSection = 0;        // 1 inside <thead>, 2 inside <tfoot>
+    std::vector<int> cellLists;  // the open lists of a cell: 0 bulleted, else the next number
+    auto tablePart = [&]() -> Element* {
+        for (Element* e = elementStack.top(); e && e != parent; e = e->parent) {
+            if (e->type == ElementType::Table || e->type == ElementType::TableRow ||
+                e->type == ElementType::TableCell || e->type == ElementType::Caption) {
+                return e;
+            }
+        }
+        return nullptr;
+    };
+    auto openElement = [&](ElementType type) {
+        auto elem = std::make_shared<Element>(type);
+        elem->parent = elementStack.top();
+        elementStack.top()->children.push_back(elem);
+        elementStack.push(elem.get());
+        return elem.get();
+    };
+    // Ends what is open inside `until`, which stays open
+    auto closeInto = [&](Element* until) {
+        flushText();
+        while (elementStack.size() > 1 && elementStack.top() != until) {
+            if (isHtmlBlockLevel(elementStack.top()->type)) trimTrailingSpace(elementStack.top());
+            elementStack.pop();
+        }
+    };
+    // What follows starts a line of its own, unless it starts one already:
+    // after a block, after a line break, or first in what holds it
+    auto ownLine = [&] {
+        flushText();
+        Element* top = elementStack.top();
+        bool afterInline = false, afterSpace = false;
+        precedingInline(top, parent, afterInline, afterSpace);
+        if (!afterInline) return;
+        auto elem = std::make_shared<Element>(ElementType::HardBreak);
+        elem->level = 1;  // a block's edge (pruneBlockEdges)
+        elem->parent = top;
+        top->children.push_back(elem);
+    };
+    // A table starts outside the paragraph or the spans left open before
+    // it, and ends a table left open
+    auto openTable = [&] {
+        Element* around = elementStack.top();
+        while (around != parent && around->type != ElementType::ListItem &&
+               around->type != ElementType::BlockQuote) {
+            around = around->parent;
+        }
+        closeInto(around);
+        Element* table = openElement(ElementType::Table);
+        table->language = "html";
+        tableSection = 0;
+        cellLists.clear();
+        return table;
+    };
+    // A table tag. False: the tag is not one, and is read as any other.
+    auto tableTag = [&](const HtmlTag& tag, const std::string& tagStr) {
+        const bool cellTag = tag.name == "td" || tag.name == "th";
+        const bool section = tag.name == "thead" || tag.name == "tbody" || tag.name == "tfoot";
+        if (!cellTag && !section && tag.name != "table" && tag.name != "tr" && tag.name != "caption") return false;
+        Element* part = tablePart();
+        const bool inCell = part && (part->type == ElementType::TableCell || part->type == ElementType::Caption);
+        if (flatTables > 0 || (tag.name == "table" && !tag.isClosing &&
+                               (inCell || (!part && openDepth() >= kMaxBlockNesting)))) {
+            // A table read as lines: a row is a line, a space parts its cells
+            if (tag.name == "table") {
+                flatTables += tag.isClosing ? -1 : 1;
+                ownLine();
+            } else if (cellTag) {
+                flushText(true);
+                if (!tag.isClosing) textBuffer = " ";
+            } else if (!tag.isClosing) {
+                ownLine();
+            }
+            return true;
+        }
+        Element* table = part;
+        while (table && table->type != ElementType::Table) table = table->parent;
+        if (tag.name == "table") {
+            if (tag.isClosing) {
+                if (!table) return true;
+                closeInto(table);
+                elementStack.pop();
+                return true;
+            }
+            openTable();
+            return true;
+        }
+        if (tag.isClosing) {
+            // An end tag ends its part and what is open inside it; one
+            // with nothing of its own open ends nothing
+            if (!table) return true;
+            if (section) {
+                closeInto(table);
+                tableSection = 0;
+                return true;
+            }
+            const ElementType type = tag.name == "tr" ? ElementType::TableRow :
+                                     cellTag ? ElementType::TableCell : ElementType::Caption;
+            for (Element* e = elementStack.top(); e != table; e = e->parent) {
+                if (e->type != type || (cellTag && e->header != (tag.name == "th"))) continue;
+                closeInto(e);
+                trimCell(e);
+                elementStack.pop();
+                break;
+            }
+            return true;
+        }
+        if (!table) {
+            // Rows or cells with no <table> around them (the rest of a
+            // table after Markdown inside it) make a table of their own
+            if (section || tag.name == "caption") return true;
+            table = openTable();
+        }
+        if (section) {
+            closeInto(table);
+            tableSection = tag.name == "thead" ? 1 : tag.name == "tfoot" ? 2 : 0;
+            return true;
+        }
+        if (tag.name == "caption") {
+            closeInto(table);
+            openElement(ElementType::Caption);
+            return true;
+        }
+        if (tag.name == "tr") {
+            closeInto(table);
+        } else {
+            // A cell ends the cell open before it, in the row they share
+            Element* row = elementStack.top();
+            while (row != table && row->type != ElementType::TableRow) row = row->parent;
+            closeInto(row);
+        }
+        if (elementStack.top() == table) {
+            Element* row = openElement(ElementType::TableRow);
+            row->header = tableSection == 1;
+            row->level = tableSection == 2 ? 2 : 0;  // a <tfoot> row, until finishHtmlTables
+        }
+        if (cellTag) {
+            Element* cell = openElement(ElementType::TableCell);
+            cell->header = tag.name == "th";
+            if (tagStr.find('=') != std::string::npos) {
+                cell->colSpan = (uint16_t)std::max(1, spanAttribute(tagStr, "colspan", 1, 1000));
+                cell->rowSpan = (uint16_t)spanAttribute(tagStr, "rowspan", 1, 65534);
+                cell->align = cellAlignment(tagStr);
+            }
+            cellLists.clear();
+        }
+        return true;
+    };
+    // A block tag inside a cell or a caption. False: the tag is not one.
+    auto cellBlockTag = [&](const HtmlTag& tag) {
+        const std::string& name = tag.name;
+        const bool heading = name.size() == 2 && name[0] == 'h' && name[1] >= '1' && name[1] <= '6';
+        if (name == "ul" || name == "ol") {
+            if (!tag.isClosing) cellLists.push_back(name == "ol" ? 1 : 0);
+            else if (!cellLists.empty()) cellLists.pop_back();
+            ownLine();
+        } else if (name == "li") {
+            ownLine();
+            if (!tag.isClosing) {
+                int* number = cellLists.empty() || cellLists.back() == 0 ? nullptr : &cellLists.back();
+                auto mark = std::make_shared<Element>(ElementType::Text);
+                mark->text = number ? std::to_string((*number)++) + ". " : "\xE2\x80\xA2 ";
+                mark->parent = elementStack.top();
+                elementStack.top()->children.push_back(mark);
+            }
+        } else if (heading || name == "pre") {
+            const ElementType type = heading ? ElementType::Strong : ElementType::Code;
+            if (!tag.isClosing) {
+                ownLine();
+                openElement(type);
+            } else {
+                for (Element* e = elementStack.top(); e->type != ElementType::TableCell &&
+                                                      e->type != ElementType::Caption; e = e->parent) {
+                    if (e->type != type) continue;
+                    closeInto(e);
+                    elementStack.pop();
+                    break;
+                }
+                ownLine();
+            }
+        } else if (name == "p" || name == "blockquote" || name == "hr" || isPlainBlockTag(name)) {
+            ownLine();
+        } else {
+            return false;
+        }
+        return true;
     };
 
     while (pos < html.length()) {
@@ -1860,11 +2919,28 @@ void parseHtmlIntoElements(const std::string& html, Element* parent) {
                 pos = tagEnd + 1;
                 continue;
             }
-        } else if (tag.name != "li" && !tag.isSelfClosing && htmlTagNests(tag.name, block) &&
+        } else if (tag.name != "li" && htmlTagNests(tag.name, block) &&
                    openDepth() >= (block ? kMaxBlockNesting : kMaxNesting)) {
-            flattened[tag.name]++;
+            // A tag written as closing itself (<b/>) opens its element like
+            // any other and no close tag follows it: it counts against the
+            // depth too, and leaves no close tag to skip
+            if (!tag.isSelfClosing) flattened[tag.name]++;
             pos = tagEnd + 1;
             continue;
+        }
+
+        // A table's own tags; then, inside a cell, the tags of blocks. A
+        // tag between a table's cells opens nothing there.
+        if (tableTag(tag, tagStr)) {
+            pos = tagEnd + 1;
+            continue;
+        }
+        if (Element* part = tablePart(); part && tagStr.compare(0, 4, "<!--") != 0) {
+            const bool inCell = part->type == ElementType::TableCell || part->type == ElementType::Caption;
+            if (!inCell || cellBlockTag(tag)) {
+                pos = tagEnd + 1;
+                continue;
+            }
         }
 
         // Handle different tags
@@ -2078,8 +3154,13 @@ void parseHtmlIntoElements(const std::string& html, Element* parent) {
                 textBuffer.clear(); // Discard rp content (e.g. parentheses)
             }
         }
-        // Ignore div, span, and other container tags but process their content
-        else if (tag.name == "div" || tag.name == "span") {
+        // A <div>, <details>, <summary> and their like draw no box, but what
+        // they hold stands on lines of its own
+        else if (isPlainBlockTag(tag.name)) {
+            ownLine();
+        }
+        // Ignore span and other tags but process their content
+        else if (tag.name == "span") {
             // Just continue processing content
         }
         // Skip comments
@@ -2100,6 +3181,89 @@ void parseHtmlIntoElements(const std::string& html, Element* parent) {
         elementStack.pop();
     }
     pruneEmptyWrappers(parent);
+    pruneBlockEdges(parent);
+    finishHtmlTables(parent);
+}
+
+TableGrid tableGrid(const Element& table) {
+    // As many columns as md4c gives a pipe table at most
+    constexpr int kMaxColumns = 128;
+    TableGrid grid;
+    for (const auto& child : table.children) {
+        if (child->type == ElementType::TableRow) grid.rows.push_back(child.get());
+    }
+    grid.rowCount = (int)grid.rows.size();
+    if (grid.rows.empty()) return grid;
+    const bool html = table.language == "html";
+    auto cellsOf = [](const Element* row) {
+        int count = 0;
+        for (const auto& cell : row->children) count += cell->type == ElementType::TableCell;
+        return count;
+    };
+
+    if (!html) {
+        grid.headerRows = 1;
+        grid.colCount = table.col_count > 0 ? table.col_count : cellsOf(grid.rows[0]);
+    } else {
+        // The header: the rows of the <thead>, or the first rows whose
+        // cells are all <th>
+        for (const Element* row : grid.rows) {
+            bool head = row->header;
+            if (!head && !row->children.empty()) {
+                head = std::all_of(row->children.begin(), row->children.end(),
+                                   [](const ElementPtr& cell) { return cell->header; });
+            }
+            if (!head) break;
+            grid.headerRows++;
+        }
+    }
+
+    // How many more rows the cell above still covers in each column
+    std::vector<int> covered(html ? kMaxColumns : 0, 0);
+    for (int r = 0; r < grid.rowCount; r++) {
+        const Element* row = grid.rows[(size_t)r];
+        const int count = cellsOf(row);
+        int col = 0, index = 0;
+        for (const auto& cell : row->children) {
+            if (cell->type != ElementType::TableCell) continue;
+            TableGrid::Cell placed;
+            placed.cell = cell.get();
+            placed.row = r;
+            placed.index = index++;
+            placed.count = count;
+            placed.header = r < grid.headerRows || (html && cell->header);
+            if (html) {
+                while (col < kMaxColumns && covered[(size_t)col] > 0) col++;
+                if (col >= kMaxColumns) break;
+                placed.colSpan = 1;
+                while (placed.colSpan < cell->colSpan && col + placed.colSpan < kMaxColumns &&
+                       covered[(size_t)(col + placed.colSpan)] == 0) {
+                    placed.colSpan++;
+                }
+                const int below = grid.rowCount - r;
+                placed.rowSpan = cell->rowSpan == 0 ? below : std::min<int>(cell->rowSpan, below);
+                for (int k = 0; k < placed.colSpan; k++) covered[(size_t)(col + k)] = placed.rowSpan;
+                grid.colCount = std::max(grid.colCount, col + placed.colSpan);
+            } else if (col >= grid.colCount) {
+                break;
+            }
+            placed.col = col;
+            col += placed.colSpan;
+            grid.cells.push_back(placed);
+        }
+        for (int& rows : covered) rows = std::max(0, rows - 1);
+    }
+
+    grid.slots.assign((size_t)grid.rowCount * (size_t)grid.colCount, -1);
+    for (size_t i = 0; i < grid.cells.size(); i++) {
+        const TableGrid::Cell& cell = grid.cells[i];
+        for (int r = cell.row; r < cell.row + cell.rowSpan; r++) {
+            for (int c = cell.col; c < cell.col + cell.colSpan; c++) {
+                grid.slots[(size_t)r * (size_t)grid.colCount + (size_t)c] = (int)i;
+            }
+        }
+    }
+    return grid;
 }
 
 } // namespace qmd

@@ -5,11 +5,13 @@
 // key so the launcher doubles as a shortcut primer.
 
 #include "startpage.h"
+#include "ui_paint.h"
 #include "annotations.h"
 #include "d2d_init.h"
 #include "document.h"
 #include "i18n.h"
 #include "settings.h"
+#include "sheet_ui.h"
 #include "tabs.h"
 #include "utils.h"
 
@@ -239,17 +241,18 @@ static D2D1_COLOR_F withA(D2D1_COLOR_F c, float a) {
     return c;
 }
 
-// One-shot layout: exact size/weight, optional tracking (design uses
-// letter-spacing on the wordmark and section labels) and ellipsis
-// trimming for paths. Caller releases.
-static IDWriteTextLayout* spLayout(App& app, const std::wstring& text,
-                                   float sizeDip, DWRITE_FONT_WEIGHT weight,
-                                   float maxW, bool wrap = false,
-                                   bool ellipsis = false,
-                                   float trackingDip = 0.0f) {
+static IDWriteTextFormat* spFormat(App& app, float sizeDip,
+                                   DWRITE_FONT_WEIGHT weight,
+                                   bool wrap, bool ellipsis) {
+    for (const auto& entry : app.startPageFormats) {
+        if (entry.sizeDip == sizeDip && entry.weight == weight &&
+            entry.wrap == wrap && entry.ellipsis == ellipsis) {
+            return entry.format;
+        }
+    }
     IDWriteTextFormat* fmt = nullptr;
     app.dwriteFactory->CreateTextFormat(
-        L"Segoe UI", nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
+        paint::uiFace(), nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_STRETCH_NORMAL, dpi(app, sizeDip), L"en-us", &fmt);
     if (!fmt) return nullptr;
     useUiFontFallback(app, fmt);
@@ -263,11 +266,24 @@ static IDWriteTextLayout* spLayout(App& app, const std::wstring& text,
             sign->Release();
         }
     }
+    app.startPageFormats.push_back({sizeDip, weight, wrap, ellipsis, fmt});
+    return fmt;
+}
+
+// One-shot layout: exact size/weight, optional tracking (design uses
+// letter-spacing on the wordmark and section labels) and ellipsis
+// trimming for paths. Caller releases.
+static IDWriteTextLayout* spLayout(App& app, const std::wstring& text,
+                                   float sizeDip, DWRITE_FONT_WEIGHT weight,
+                                   float maxW, bool wrap = false,
+                                   bool ellipsis = false,
+                                   float trackingDip = 0.0f) {
+    IDWriteTextFormat* fmt = spFormat(app, sizeDip, weight, wrap, ellipsis);
+    if (!fmt) return nullptr;
     IDWriteTextLayout* layout = nullptr;
     app.dwriteFactory->CreateTextLayout(text.c_str(), (UINT32)text.size(),
                                         fmt, std::max(1.0f, maxW),
                                         dpi(app, 400.0f), &layout);
-    fmt->Release();
     if (layout && trackingDip != 0.0f) {
         IDWriteTextLayout1* l1 = nullptr;
         if (SUCCEEDED(layout->QueryInterface(__uuidof(IDWriteTextLayout1),
@@ -372,12 +388,16 @@ bool startPageActive(const App& app) {
            !app.startPageEmbeddedOpen;
 }
 
-void startPageRefreshRecents(App& app) {
+void startPageSeedRecents(App& app, const Settings& settings) {
     app.startPageRecents.clear();
-    Settings stored = loadSettings();
-    for (const auto& recent : stored.recentFiles) {
+    app.startPageRecents.reserve(settings.recentFiles.size());
+    for (const auto& recent : settings.recentFiles) {
         app.startPageRecents.push_back({recent.path, recent.when});
     }
+}
+
+void startPageRefreshRecents(App& app) {
+    startPageSeedRecents(app, loadSettings());
 }
 
 int startPageHitAt(const App& app, float x, float y) {
@@ -426,29 +446,9 @@ void startPageOpenEmbedded(App& app, HWND hwnd, int card) {
 // --- Rendering -----------------------------------------------------------
 
 void startPageEnsureIcon(App& app) {
-    if (app.startPageIconBitmap || !app.wicFactory || !app.renderTarget)
+    if (app.startPageIconBitmap || !app.renderTarget)
         return;
-    HICON icon = (HICON)LoadImageW(GetModuleHandleW(nullptr), L"IDI_ICON1",
-                                   IMAGE_ICON, 64, 64, 0);
-    if (!icon) return;
-    IWICBitmap* wicBitmap = nullptr;
-    if (SUCCEEDED(app.wicFactory->CreateBitmapFromHICON(icon, &wicBitmap)) &&
-        wicBitmap) {
-        IWICFormatConverter* converter = nullptr;
-        if (SUCCEEDED(app.wicFactory->CreateFormatConverter(&converter)) &&
-            converter) {
-            if (SUCCEEDED(converter->Initialize(
-                    wicBitmap, GUID_WICPixelFormat32bppPBGRA,
-                    WICBitmapDitherTypeNone, nullptr, 0.0,
-                    WICBitmapPaletteTypeCustom))) {
-                app.renderTarget->CreateBitmapFromWicBitmap(
-                    converter, nullptr, &app.startPageIconBitmap);
-            }
-            converter->Release();
-        }
-        wicBitmap->Release();
-    }
-    DestroyIcon(icon);
+    app.startPageIconBitmap = createAppIconBitmap(app.renderTarget, 64);
 }
 
 void renderStartPage(App& app) {
@@ -460,18 +460,25 @@ void renderStartPage(App& app) {
     D2D1_COLOR_F white = D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f);
     D2D1_COLOR_F text = th.text;
     D2D1_COLOR_F heading = th.heading;
-    D2D1_COLOR_F accent = th.accent;
+    D2D1_COLOR_F accent = themeUiAccent(th);
+    // The buttons and Learn's cards are the window's surfaces: a CSS
+    // theme's --ui-panel, --ui-text and --ui-border; what stands on the
+    // page keeps the page's colours
+    const D2D1_COLOR_F ink = themeUiText(th);
 
     // Theme-derived surfaces: dark themes lift toward the (light) text,
     // light themes toward paper white, mirroring the settings cards
-    D2D1_COLOR_F surface = th.isDark ? mixToward(th.background, text, 0.06f)
-                                     : mixToward(th.background, white, 0.60f);
-    D2D1_COLOR_F surfaceBorder = withA(text, th.isDark ? 0.12f : 0.14f);
-    D2D1_COLOR_F card = th.isDark ? mixToward(th.background, text, 0.05f)
-                                  : mixToward(th.background, white, 0.55f);
-    D2D1_COLOR_F cardBorder = withA(text, 0.10f);
+    D2D1_COLOR_F surface = themeUiPanel(th, th.isDark ? mixToward(th.background, text, 0.06f)
+                                                      : mixToward(th.background, white, 0.60f));
+    D2D1_COLOR_F surfaceBorder = themeUiBorder(th, withA(ink, th.isDark ? 0.12f : 0.14f));
+    D2D1_COLOR_F card = themeUiPanel(th, th.isDark ? mixToward(th.background, text, 0.05f)
+                                                   : mixToward(th.background, white, 0.55f));
+    D2D1_COLOR_F cardBorder = themeUiBorder(th, withA(ink, 0.10f));
     D2D1_COLOR_F chipBg = mixToward(th.background, text, 0.07f);
     D2D1_COLOR_F chipFg = withA(text, 0.60f);
+    // A key chip on a button
+    const D2D1_COLOR_F buttonChipBg = th.uiPanel ? mixToward(surface, ink, 0.07f) : chipBg;
+    const D2D1_COLOR_F buttonChipFg = withA(ink, 0.60f);
     D2D1_COLOR_F hoverBg = mixToward(th.background, text, 0.06f);
     float accentLum =
         0.299f * accent.r + 0.587f * accent.g + 0.114f * accent.b;
@@ -526,16 +533,20 @@ void renderStartPage(App& app) {
     if (verL) verL->Release();
     if (wm) wm->Release();
 
-    IDWriteTextLayout* tag = spLayout(app, tr(app, "start.tagline"), 14.0f,
+    IDWriteTextLayout* tag = spLayout(app, tr(app, "start.tagline"), 13.0f,
                                       DWRITE_FONT_WEIGHT_NORMAL, leftW);
     DWRITE_TEXT_METRICS tagM = spMetrics(tag);
     float tagY = y0 + heroH + dpi(app, 6.0f);
     spDraw(app, tag, x0, tagY, withA(text, 0.56f));
     if (tag) tag->Release();
 
-    // --- Action buttons: Open a file (accent), New document, Browse
+    // --- Action buttons, two by two and as wide as the column: opening
+    // what exists (Open a file, the accent, and Browse) over making
+    // something new (New document, New sheet). One column when two would
+    // not fit side by side.
     float btnY = tagY + tagM.height + dpi(app, 26.0f);
     float btnH = dpi(app, 38.0f);
+    float btnGap = dpi(app, 8.0f);
     struct Btn {
         const char* label;
         std::wstring key;
@@ -543,28 +554,33 @@ void renderStartPage(App& app) {
         int id;
     };
     // The chips show the user's actual bindings, not hardcoded defaults
-    Btn btns[3] = {
+    Btn btns[4] = {
         {"start.open", L"Ctrl+O", true, 1},
-        {"start.new", keyLabel(app.keymap[KA_NEWFILE]), false, 2},
         {"start.browse", keyLabel(app.keymap[KA_BROWSE]), false, 3},
+        {"start.new", keyLabel(app.keymap[KA_NEWFILE]), false, 2},
+        {"start.new_sheet", L"S", false, 6},
     };
-    float bx = x0;
-    for (const Btn& b : btns) {
-        IDWriteTextLayout* label = spLayout(
-            app, tr(app, b.label), 13.0f,
-            b.primary ? DWRITE_FONT_WEIGHT_SEMI_BOLD
-                      : DWRITE_FONT_WEIGHT_NORMAL,
-            4096.0f);
-        DWRITE_TEXT_METRICS lm = spMetrics(label);
-        IDWriteTextLayout* keyL = spLayout(app, b.key, 11.0f,
+    IDWriteTextLayout* labels[4] = {};
+    float widest = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        labels[i] = spLayout(app, tr(app, btns[i].label), 13.0f,
+                             btns[i].primary ? DWRITE_FONT_WEIGHT_SEMI_BOLD
+                                             : DWRITE_FONT_WEIGHT_NORMAL,
+                             4096.0f);
+        IDWriteTextLayout* keyL = spLayout(app, btns[i].key, 11.0f,
                                            DWRITE_FONT_WEIGHT_NORMAL,
                                            4096.0f);
-        DWRITE_TEXT_METRICS km = spMetrics(keyL);
+        float keyW = btns[i].key.empty() ? 0.0f : spMetrics(keyL).width + dpi(app, 14.0f) + dpi(app, 12.0f);
         if (keyL) keyL->Release();
-        float chipW = km.width + dpi(app, 14.0f);
-        float w = dpi(app, 14.0f) + lm.width + dpi(app, 9.0f) + chipW +
-                  dpi(app, 14.0f);
-        D2D1_RECT_F r = D2D1::RectF(bx, btnY, bx + w, btnY + btnH);
+        widest = std::max(widest, dpi(app, 14.0f) + spMetrics(labels[i]).width + keyW + dpi(app, 14.0f));
+    }
+    int cols = widest * 2.0f + btnGap <= leftW ? 2 : 1;
+    float btnW = cols == 2 ? (leftW - btnGap) * 0.5f : leftW;
+    for (int i = 0; i < 4; ++i) {
+        const Btn& b = btns[i];
+        float bx = x0 + (float)(i % cols) * (btnW + btnGap);
+        float by = btnY + (float)(i / cols) * (btnH + btnGap);
+        D2D1_RECT_F r = D2D1::RectF(bx, by, bx + btnW, by + btnH);
         D2D1_ROUNDED_RECT rr =
             D2D1::RoundedRect(r, dpi(app, 8.0f), dpi(app, 8.0f));
         bool hov = app.startPageHover == b.id;
@@ -582,23 +598,24 @@ void renderStartPage(App& app) {
             app.renderTarget->FillRoundedRectangle(rr, app.brush);
         } else {
             D2D1_COLOR_F fill = surface;
-            if (hov) fill = mixToward(surface, text, 0.04f);
+            if (hov) fill = mixToward(surface, ink, 0.04f);
             app.brush->SetColor(fill);
             app.renderTarget->FillRoundedRectangle(rr, app.brush);
             app.brush->SetColor(surfaceBorder);
             app.renderTarget->DrawRoundedRectangle(rr, app.brush, 1.0f);
         }
-        float tx = bx + dpi(app, 14.0f);
-        spDraw(app, label, tx, btnY + (btnH - lm.height) * 0.5f,
-               b.primary ? onAccent : text);
-        if (label) label->Release();
-        D2D1_COLOR_F kBg = b.primary ? withA(onAccent, 0.14f) : chipBg;
-        D2D1_COLOR_F kFg = b.primary ? withA(onAccent, 0.75f) : chipFg;
-        spChip(app, b.key, tx + lm.width + dpi(app, 9.0f),
-               btnY + btnH * 0.5f, kBg, kFg);
+        DWRITE_TEXT_METRICS lm = spMetrics(labels[i]);
+        spDraw(app, labels[i], bx + dpi(app, 14.0f), by + (btnH - lm.height) * 0.5f,
+               b.primary ? onAccent : ink);
+        if (labels[i]) labels[i]->Release();
+        D2D1_COLOR_F kBg = b.primary ? withA(onAccent, 0.14f) : buttonChipBg;
+        D2D1_COLOR_F kFg = b.primary ? withA(onAccent, 0.75f) : buttonChipFg;
+        if (!b.key.empty())
+            spChip(app, b.key, r.right - dpi(app, 12.0f), by + btnH * 0.5f,
+                   kBg, kFg, true);
         addHit(r.left, r.top, r.right, r.bottom, b.id);
-        bx += w + dpi(app, 8.0f);
     }
+    btnY += (float)((4 + cols - 1) / cols - 1) * (btnH + btnGap);
 
     // --- RECENT
     float recY = btnY + btnH + dpi(app, 34.0f);
@@ -610,7 +627,7 @@ void renderStartPage(App& app) {
     if (recH) recH->Release();
     if (!app.startPageRecents.empty()) {
         IDWriteTextLayout* clearL = spLayout(app, tr(app, "start.clear"),
-                                             11.5f, DWRITE_FONT_WEIGHT_NORMAL,
+                                             12.0f, DWRITE_FONT_WEIGHT_NORMAL,
                                              4096.0f);
         DWRITE_TEXT_METRICS cm = spMetrics(clearL);
         float cx = x0 + leftW - cm.width;
@@ -628,7 +645,7 @@ void renderStartPage(App& app) {
     int shown = std::min<int>(5, (int)app.startPageRecents.size());
     if (shown == 0) {
         IDWriteTextLayout* empty = spLayout(app, tr(app, "start.empty"),
-                                            12.5f, DWRITE_FONT_WEIGHT_NORMAL,
+                                            12.0f, DWRITE_FONT_WEIGHT_NORMAL,
                                             leftW);
         spDraw(app, empty, x0, rowY + dpi(app, 10.0f), withA(text, 0.42f));
         if (empty) empty->Release();
@@ -653,15 +670,26 @@ void renderStartPage(App& app) {
                     dpi(app, 2.0f), dpi(app, 2.0f)),
                 app.brush);
         }
-        // Little page glyph
+        // Little page glyph, or four cards for a sheet
         float gx = x0;
         float gy = top + (rowH - dpi(app, 15.0f)) * 0.5f;
         app.brush->SetColor(withA(text, 0.5f));
-        app.renderTarget->DrawRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(gx, gy, gx + dpi(app, 12.0f),
-                                          gy + dpi(app, 15.0f)),
-                              dpi(app, 2.0f), dpi(app, 2.0f)),
-            app.brush, 1.0f);
+        if (isSheetPath(rd.path)) {
+            float c = dpi(app, 5.5f), g = dpi(app, 2.0f);
+            for (int k = 0; k < 4; ++k) {
+                float cx = gx + (k % 2) * (c + g) - dpi(app, 0.5f);
+                float cy = gy + dpi(app, 1.5f) + (k / 2) * (c + g);
+                app.renderTarget->DrawRoundedRectangle(
+                    D2D1::RoundedRect(D2D1::RectF(cx, cy, cx + c, cy + c), dpi(app, 1.2f), dpi(app, 1.2f)),
+                    app.brush, 1.0f);
+            }
+        } else {
+            app.renderTarget->DrawRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(gx, gy, gx + dpi(app, 12.0f),
+                                              gy + dpi(app, 15.0f)),
+                                  dpi(app, 2.0f), dpi(app, 2.0f)),
+                app.brush, 1.0f);
+        }
 
         std::string pathUtf8 = rd.path;
         size_t slash = pathUtf8.find_last_of("/\\");
@@ -678,7 +706,7 @@ void renderStartPage(App& app) {
         float chipW = spChip(app, digit, x0 + leftW, top + rowH * 0.5f,
                              chipBg, chipFg, true, &chipRect);
         IDWriteTextLayout* whenL =
-            spLayout(app, relativeWhen(app, rd.when), 11.5f,
+            spLayout(app, relativeWhen(app, rd.when), 12.0f,
                      DWRITE_FONT_WEIGHT_NORMAL, 4096.0f);
         DWRITE_TEXT_METRICS whenM = spMetrics(whenL);
         float whenX = x0 + leftW - chipW - dpi(app, 12.0f) - whenM.width;
@@ -687,7 +715,7 @@ void renderStartPage(App& app) {
         if (whenL) whenL->Release();
 
         float nameX = gx + dpi(app, 12.0f) + dpi(app, 12.0f);
-        IDWriteTextLayout* nameL = spLayout(app, name, 13.5f,
+        IDWriteTextLayout* nameL = spLayout(app, name, 13.0f,
                                             DWRITE_FONT_WEIGHT_NORMAL,
                                             leftW * 0.55f, false, true);
         DWRITE_TEXT_METRICS nameM = spMetrics(nameL);
@@ -711,7 +739,8 @@ void renderStartPage(App& app) {
     // --- LEARN column
     if (twoCols) {
         float x1 = x0 + leftW + colGap;
-        float ly = y0 + dpi(app, 118.0f);
+        // Level with the top of the page: its heading beside the icon
+        float ly = y0 + (heroH - iconSize) * 0.5f;
         IDWriteTextLayout* learnH = spLayout(
             app, tr(app, "start.learn"), 11.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
             4096.0f, false, false, 1.5f);
@@ -725,12 +754,13 @@ void renderStartPage(App& app) {
             const char* title;
             const char* desc;
         };
-        Card cards[3] = {
+        Card cards[4] = {
             {L"\u270E", "start.learn_sample", "start.learn_sample_d"},
             {L"\u25C8", "start.learn_mermaid", "start.learn_mermaid_d"},
             {L"\u2318", "start.learn_md", "start.learn_md_d"},
+            {L"\u29C9", "start.learn_sheet", "start.learn_sheet_d"},
         };
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 4; i++) {
             float padX = dpi(app, 16.0f);
             float padY = dpi(app, 14.0f);
             IDWriteTextLayout* title = spLayout(app, tr(app, cards[i].title),
@@ -749,9 +779,9 @@ void renderStartPage(App& app) {
             D2D1_ROUNDED_RECT rr =
                 D2D1::RoundedRect(r, dpi(app, 9.0f), dpi(app, 9.0f));
             bool hov = app.startPageHover == 20 + i;
-            app.brush->SetColor(hov ? mixToward(card, text, 0.03f) : card);
+            app.brush->SetColor(hov ? mixToward(card, ink, 0.03f) : card);
             app.renderTarget->FillRoundedRectangle(rr, app.brush);
-            app.brush->SetColor(hov ? withA(text, 0.20f) : cardBorder);
+            app.brush->SetColor(hov ? withA(ink, 0.20f) : cardBorder);
             app.renderTarget->DrawRoundedRectangle(rr, app.brush, 1.0f);
 
             IDWriteTextLayout* ic = spLayout(app, cards[i].ic, 14.0f,
@@ -762,10 +792,10 @@ void renderStartPage(App& app) {
                    ly + padY + (tm.height - im.height) * 0.5f, accent);
             if (ic) ic->Release();
             spDraw(app, title, x1 + padX + im.width + dpi(app, 9.0f),
-                   ly + padY, heading);
+                   ly + padY, themeUiHeading(th));
             if (title) title->Release();
             spDraw(app, desc, x1 + padX, ly + padY + tm.height + dpi(app, 5.0f),
-                   withA(text, 0.52f));
+                   withA(ink, 0.52f));
             if (desc) desc->Release();
             addHit(r.left, r.top, r.right, r.bottom, 20 + i);
             ly += cardH + dpi(app, 10.0f);

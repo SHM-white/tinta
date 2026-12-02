@@ -144,12 +144,22 @@ void deepCases(App& app) {
         {"Markdown links around images",
          "Start " + repeat("[![", 5000) + "deep" + repeat("](i.png)](#a)", 5000) + " end.\n", "", 0},
         {"inline HTML spans", "Start " + repeat("<sub>", 5000) + "deep" + repeat("</sub>", 5000) + " end.\n", "", 0},
+        // Each level's ~~ wraps the span inside it, one more level each
+        {"Markdown strong in strikethrough",
+         "Start " + repeat("~~**a ", 5000) + "deep" + repeat(" b**~~", 5000) + " end.\n", "", 0},
+        {"inline HTML spans in highlights",
+         "Start " + repeat("==<sub>a ", 5000) + "deep" + repeat(" b</sub>==", 5000) + " end.\n", "", 0},
         {"inline HTML marks", "Start " + repeat("<mark>", 20000) + "deep" + repeat("</mark>", 20000) + " end.\n", "", 0},
         {"HTML list", htmlList + "\n\nAfter.\n", "level ", 5000},
         {"HTML list left open", repeat("<ul><li>", 5000) + "deep\n\nAfter.\n", "", 0},
         {"HTML quotes", repeat("<blockquote>", 5000) + "deep" + repeat("</blockquote>", 5000) + "\n\nAfter.\n", "", 0},
         {"HTML spans in a block", "<div>" + repeat("<b>", 20000) + "deep" + repeat("</b>", 20000) + "</div>\n\nAfter.\n",
          "", 0},
+        // Written as closing themselves, which opens them all the same and
+        // closes none: <b/> is <b> to a browser
+        {"HTML spans that close themselves", "<div>" + repeat("<b/>", 100000) + "deep" + "</div>\n\nAfter.\n", "", 0},
+        {"HTML blocks that close themselves",
+         "<div>" + repeat("<blockquote/><p/><i/>", 30000) + "deep" + "</div>\n\nAfter.\n", "", 0},
     };
     for (const auto& item : cases) {
         scenario = item.name;

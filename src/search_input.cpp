@@ -1,4 +1,5 @@
 #include "search.h"
+#include "clipboard_keys.h"
 #include "search_panel.h"
 #include "editor.h"
 #include "input.h"
@@ -35,6 +36,27 @@ ComPtr<IDWriteTextLayout> fieldLayout(App& app, const std::wstring& text) {
         if (app.fontFallback && SUCCEEDED(layout.As(&fallback))) fallback->SetFontFallback(app.fontFallback);
     }
     return layout;
+}
+// How far under its top a layout's first line has its baseline
+float baselineOf(IDWriteTextLayout* layout) {
+    if (!layout) return 0;
+    DWRITE_LINE_METRICS first{};
+    UINT32 count = 0;
+    if (SUCCEEDED(layout->GetLineMetrics(&first, 1, &count))) return count ? first.baseline : 0;
+    std::vector<DWRITE_LINE_METRICS> lines(count);  // a pasted line break: more lines than one
+    return count && SUCCEEDED(layout->GetLineMetrics(lines.data(), count, &count)) ? lines[0].baseline : 0;
+}
+// A field's text stands on the line the bar's own words stand on: the
+// placeholder, the count, the buttons. What is typed can come in another
+// face, a Chinese word in the document's face for Chinese (cjkFont=), and
+// a face with more room over its letters has its baseline lower in its
+// line. Drawn from the field's top such a word stood low, with its feet
+// cut off at the field's lower edge (#319). The line is moved so that its
+// baseline is where the bar's own face has it
+float baselineShift(App& app, IDWriteTextLayout* layout) {
+    if (!layout) return 0;
+    auto own = fieldLayout(app, std::wstring());
+    return own ? baselineOf(own.Get()) - baselineOf(layout) : 0;
 }
 float caretX(IDWriteTextLayout* layout, size_t caret) {
     if (!layout || !caret) return 0;
@@ -142,7 +164,8 @@ void focusSourceEditor(App& app) {
     releaseSearchInput(app);
 }
 bool sourceEditorHasFocus(const App& app) {
-    return app.editMode && !app.editorReadingPreview && !app.tableEditActive && !(app.showSearch && app.searchActive);
+    return app.editMode && !app.editorReadingPreview && !editorLiveOn(app) && !app.tableEditActive &&
+           !(app.showSearch && app.searchActive);
 }
 void focusSearchInput(App& app, bool replace) {
     bool reacquire = !app.searchActive || app.tableEditActive;
@@ -173,7 +196,68 @@ void openSearchInput(App& app, bool replace) {
     state.anchor = 0;
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
+// The match after (or before) a place in the text, round the ends
+template <typename Matches>
+static int matchBeside(const Matches& matches, size_t pos, bool backward) {
+    const int count = static_cast<int>(matches.size());
+    if (backward) {
+        for (int i = count - 1; i >= 0; --i) if (matches[i].startPos < pos) return i;
+        return count - 1;
+    }
+    for (int i = 0; i < count; ++i) if (matches[i].startPos > pos) return i;
+    return 0;
+}
+// Enter, the arrows and F3: one match on, or one back, round the ends
+static void stepMatch(App& app, bool backward) {
+    int count = static_cast<int>(app.editMode ? app.editorSearchMatches.size() : app.searchMatches.size());
+    int& index = app.editMode ? app.editorSearchCurrentIndex : app.searchCurrentIndex;
+    if (count) index = (index + (backward ? count-1 : 1)) % count;
+    if (app.editMode) { app.searchCurrentIndex = index; scrollEditorToMatch(app); }
+    else scrollToCurrentMatch(app);
+}
+void searchInputRepeat(App& app, HWND hwnd, bool backward) {
+    if (app.showSearch) {
+        if (app.editMode) editorSearchRefresh(app);
+        stepMatch(app, backward);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
+    // The bar clears its word as it closes: these are what it left
+    const App::SearchMemory last = app.searchLast;
+    openSearchInput(app);
+    if (last.query.empty()) return;
+    app.searchQuery = last.query;
+    auto& state = app.searchFields[0];
+    state.caret = last.query.size();
+    state.anchor = 0;  // selected, so typing starts another search
+    if (app.editMode) performEditorSearch(app);
+    else performSearch(app);
+    // In the document and view it was closed in, on from the match it was
+    // closed on; anywhere else from the first, or backwards from the last
+    const bool same = last.hasPos && last.edit == app.editMode && last.file == app.currentFile;
+    int& index = app.editMode ? app.editorSearchCurrentIndex : app.searchCurrentIndex;
+    const int count = static_cast<int>(app.editMode ? app.editorSearchMatches.size() : app.searchMatches.size());
+    if (count) {
+        if (!same) index = backward ? count - 1 : 0;
+        else if (app.editMode) index = matchBeside(app.editorSearchMatches, last.pos, backward);
+        else index = matchBeside(app.searchMatches, last.pos, backward);
+    }
+    if (app.editMode) { app.searchCurrentIndex = index; scrollEditorToMatch(app); }
+    else scrollToCurrentMatch(app);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
 void closeSearchInput(App& app) {
+    // What F3 opens the bar on again (#335)
+    if (!app.searchQuery.empty()) {
+        auto& last = app.searchLast;
+        last.query = app.searchQuery;
+        last.edit = app.editMode;
+        last.file = app.currentFile;
+        const int index = app.editMode ? app.editorSearchCurrentIndex : app.searchCurrentIndex;
+        const int count = static_cast<int>(app.editMode ? app.editorSearchMatches.size() : app.searchMatches.size());
+        last.hasPos = index >= 0 && index < count;
+        if (last.hasPos) last.pos = app.editMode ? app.editorSearchMatches[index].startPos : app.searchMatches[index].startPos;
+    }
     releaseSearchInput(app);
     closeSearchPanel(app);  // the results panel lives with the bar (#246)
     app.showSearch = false;
@@ -192,9 +276,11 @@ void closeSearchInput(App& app) {
 }
 
 bool searchInputKeyDown(App& app, HWND hwnd, WPARAM key) {
+    if (app.editMode) editorSearchRefresh(app);
     if (!shortcutModifiersAllowed(static_cast<unsigned>(key))) return false;
     bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    takeClipboardKey(key, ctrl, shift);  // Ctrl+Insert, Shift+Insert, Shift+Delete (#320)
     int field = activeField(app);
     auto& text = textFor(app, field);
     auto& state = app.searchFields[field];
@@ -222,13 +308,7 @@ bool searchInputKeyDown(App& app, HWND hwnd, WPARAM key) {
     } else if (key == VK_RETURN || key == VK_UP || key == VK_DOWN) {
         if (key == VK_RETURN && app.searchReplaceMode && ctrl) editorReplaceAll(app, hwnd);
         else if (key == VK_RETURN && field) editorReplaceCurrent(app, hwnd);
-        else {
-            int count = static_cast<int>(app.editMode ? app.editorSearchMatches.size() : app.searchMatches.size());
-            int& index = app.editMode ? app.editorSearchCurrentIndex : app.searchCurrentIndex;
-            if (count) index = (index + ((key == VK_UP || (key == VK_RETURN && shift)) ? count-1 : 1)) % count;
-            if (app.editMode) { app.searchCurrentIndex = index; scrollEditorToMatch(app); }
-            else scrollToCurrentMatch(app);
-        }
+        else stepMatch(app, key == VK_UP || (key == VK_RETURN && shift));
     } else if (key == VK_LEFT || key == VK_RIGHT || key == VK_HOME || key == VK_END) {
         bool forward = key == VK_RIGHT;
         if (key == VK_HOME) state.caret = 0;
@@ -254,6 +334,7 @@ void searchInputChar(App& app, HWND hwnd, wchar_t ch) {
     }
 }
 bool searchInputMouseDown(App& app, HWND hwnd, float x, float y) {
+    if (app.editMode) editorSearchRefresh(app);
     if (!app.showSearch) return false;
     if (app.editMode && app.searchReplaceMode) {
         for (const auto& hit : app.searchReplaceHits) {
@@ -299,8 +380,14 @@ void renderSearchField(App& app, int field, const D2D1_RECT_F& textRect,
     auto layout = fieldLayout(app, text);
     followCaret(state, layout.Get());
     bool active = app.searchActive && activeField(app) == field;
-    D2D1_POINT_2F origin = D2D1::Point2F(textRect.left-state.scrollX, textRect.top);
-    app.renderTarget->PushAxisAlignedClip(textRect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    D2D1_POINT_2F origin = D2D1::Point2F(textRect.left-state.scrollX,
+                                         textRect.top + (text.empty() ? 0.0f : baselineShift(app, layout.Get())));
+    // The field ends the text at its sides. Over and under it the bar has
+    // room, which a tall letter may reach into
+    const float room = dpi(app, 10);
+    app.renderTarget->PushAxisAlignedClip(
+        D2D1::RectF(textRect.left, textRect.top-room, textRect.right, textRect.bottom+room),
+        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     if (active && state.anchor != state.caret && layout) {
         UINT32 count = 0;
         UINT32 start = static_cast<UINT32>(std::min(state.caret, state.anchor));
@@ -308,12 +395,13 @@ void renderSearchField(App& app, int field, const D2D1_RECT_F& textRect,
         layout->HitTestTextRange(start, length, origin.x, origin.y, nullptr, 0, &count);
         std::vector<DWRITE_HIT_TEST_METRICS> hits(count);
         if (count && SUCCEEDED(layout->HitTestTextRange(start, length, origin.x, origin.y, hits.data(), count, &count))) {
-            auto color = app.theme.accent; color.a = 0.25f * alpha; app.brush->SetColor(color);
+            auto color = themeUiAccent(app.theme); color.a = 0.25f * alpha; app.brush->SetColor(color);
+            // As tall as the field, whatever the height of the face's line
             for (const auto& hit : hits) app.renderTarget->FillRectangle(
-                D2D1::RectF(hit.left, hit.top, hit.left+hit.width, hit.top+hit.height), app.brush);
+                D2D1::RectF(hit.left, textRect.top, hit.left+hit.width, textRect.bottom), app.brush);
         }
     }
-    auto color = app.theme.text; color.a = (text.empty() ? 0.4f : 1.0f) * alpha;
+    auto color = themeUiText(app.theme); color.a = (text.empty() ? 0.4f : 1.0f) * alpha;
     app.brush->SetColor(color);
     if (text.empty()) app.renderTarget->DrawText(placeholder, static_cast<UINT32>(wcslen(placeholder)), app.searchTextFormat, textRect, app.brush);
     else if (layout) app.renderTarget->DrawTextLayout(origin, layout.Get(), app.brush);

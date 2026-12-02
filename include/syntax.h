@@ -4,7 +4,6 @@
 #include "app.h"
 #include <vector>
 #include <string>
-#include <unordered_set>
 #include <string_view>
 
 // Token for syntax highlighting
@@ -41,20 +40,18 @@ struct SyntaxState {
     size_t explicitIndent = 0;
 };
 
-// Language keyword sets
-extern const std::unordered_set<std::wstring> CPP_KEYWORDS;
-extern const std::unordered_set<std::wstring> CPP_TYPES;
-extern const std::unordered_set<std::wstring> PYTHON_KEYWORDS;
-extern const std::unordered_set<std::wstring> JS_KEYWORDS;
-extern const std::unordered_set<std::wstring> RUST_KEYWORDS;
-extern const std::unordered_set<std::wstring> GO_KEYWORDS;
-extern const std::unordered_set<std::wstring> BASH_KEYWORDS;
-extern const std::unordered_set<std::wstring> CSHARP_CONTROL_FLOW;
-extern const std::unordered_set<std::wstring> CSHARP_KEYWORDS;
-extern const std::unordered_set<std::wstring> CSHARP_TYPES;
+// Whether two states read the lines after them alike: every field above
+inline bool sameState(const SyntaxState& a, const SyntaxState& b) {
+    return a.mode == b.mode && a.inBlockComment == b.inBlockComment && a.delimiter == b.delimiter &&
+           a.commentOpen == b.commentOpen && a.commentDepth == b.commentDepth && a.escape == b.escape &&
+           a.doubledQuote == b.doubledQuote && a.inTag == b.inTag && a.tagName == b.tagName &&
+           a.closingTag == b.closingTag && a.tag == b.tag && a.rawTag == b.rawTag && a.braceDepth == b.braceDepth &&
+           a.cssValue == b.cssValue && a.blockIndent == b.blockIndent && a.explicitIndent == b.explicitIndent;
+}
 
 int detectLanguage(const std::wstring& lang);
-const std::unordered_set<std::wstring>* getKeywordsForLanguage(int lang);
+void tokenizeLineInto(std::wstring_view line, int language, SyntaxState& state,
+                      std::vector<SyntaxToken>& tokens);
 std::vector<SyntaxToken> tokenizeLine(const std::wstring& line, int language, SyntaxState& state);
 std::vector<SyntaxToken> tokenizeExtendedLine(const std::wstring& line, int language, SyntaxState& state);
 D2D1_COLOR_F getTokenColor(const D2DTheme& theme, SyntaxTokenType ttype);

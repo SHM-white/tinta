@@ -5,6 +5,8 @@
 // same primitives the viewer draws, and land as embedded pictures.
 
 #include "export.h"
+#include "font_faces.h"
+#include "page_style.h"
 #include "d2d_init.h"
 #include <functional>
 #include <set>
@@ -14,6 +16,7 @@
 #include "math_render.h"
 #include "mermaid_ext.h"
 #include "network_path.h"
+#include "paper.h"
 #include "plantuml.h"
 #include "plantuml_app.h"
 #include "plantuml_queue.h"
@@ -229,6 +232,7 @@ constexpr float kRasterScale = 2.0f;
 std::string encodeWicPng(App& app, IWICBitmap* bitmap, UINT width,
                          UINT height) {
     std::string png;
+    if (!ensureWic(app)) return png;
     IStream* stream = nullptr;
     if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream))) return png;
     IWICBitmapEncoder* encoder = nullptr;
@@ -264,7 +268,7 @@ struct RasterTarget {
     UINT width = 0, height = 0;
 
     bool open(App& app, float w, float h) {
-        if (!app.wicFactory || !app.d2dFactory) return false;
+        if (!ensureWic(app) || !app.d2dFactory) return false;
         width = (UINT)std::ceil(std::max(1.0f, w));
         height = (UINT)std::ceil(std::max(1.0f, h));
         if (width > 16000 || height > 16000) return false;
@@ -488,10 +492,9 @@ void drawPrims(App& app, RasterTarget& rt, const mermaidext::Built& built,
                 float fontSize =
                     (prim.style.mono ? 13.0f : 14.0f) *
                     (prim.style.scale > 0 ? prim.style.scale : 1.0f) * scale;
+                const wchar_t* family = prim.style.mono ? app.theme.codeFontFamily : app.theme.fontFamily;
                 app.dwriteFactory->CreateTextFormat(
-                    prim.style.mono ? app.theme.codeFontFamily
-                                    : app.theme.fontFamily,
-                    nullptr,
+                    fontfaces::name(family), fontfaces::collection(family),
                     prim.style.bold ? DWRITE_FONT_WEIGHT_SEMI_BOLD
                                     : DWRITE_FONT_WEIGHT_NORMAL,
                     prim.style.italic ? DWRITE_FONT_STYLE_ITALIC
@@ -558,11 +561,12 @@ bool diagramToPng(App& app, const std::string& source, std::string& png,
 // TeX source -> PNG at 2x plus logical size and baseline
 bool mathToPng(App& app, const std::string& tex, bool display,
                std::string& png, float& logicalWidth, float& logicalHeight,
-               float& logicalBaseline) {
-    MathBoxPtr box = mathParse(app, toWide(tex),
+               float& logicalBaseline, std::wstring* tag = nullptr) {
+    MathBoxPtr box = mathParse(app, mathResolveRefs(toWide(tex), app.mathLabels),
                                (display ? 18.0f : 16.0f) * kRasterScale,
                                display);
     if (!box) return false;
+    if (tag) *tag = mathBoxTagText(box);
     float width = mathBoxWidth(box);
     float height = mathBoxHeight(box);
     if (width < 1 || height < 1) return false;
@@ -596,6 +600,7 @@ struct RunProps {
     bool superScript = false;
     bool subScript = false;
     std::string color;  // hex override (links, wiki links)
+    bool emphasisColor = false;  // color is bold's or italic's, which code keeps out of
     bool underline = false;
 };
 
@@ -614,6 +619,8 @@ struct DocxCtx {
     // Theme palette, guarded so dark themes stay readable on paper
     std::string textHex, headingHex, mutedHex, codeBgHex, borderHex;
     std::string headingColors[6], highlightBgHex, highlightTextHex;
+    // Explicit bold, italic and bold-italic colours (#310), and the rules'
+    std::string boldHex, italicHex, boldItalicHex, ruleHex;
     std::string accentHex, linkHex, quoteBorderHex;
     std::string inlineCodeHex;  // explicit override; legacy paper colors otherwise
     // Shading behind inline code; empty when the theme asks for none (#278)
@@ -629,6 +636,19 @@ struct DocxCtx {
     // CJK faces the screen draws with, and the theme's own heading face
     // (empty: headings use the body face)
     std::string bodyEastAsia, monoEastAsia, headingFont, headingEastAsia;
+    // A paper's thanks: a footnote marked * on its title (paper.h)
+    int thanksId = 0;
+    std::string thanksXml;
+    // The type and spacing as the theme sets them (docs/specs/theming.md):
+    // sizes in half-points, spacing in twips, a line in 240ths of one
+    int bodyHalfPoints = 24, codeHalfPoints = 21;
+    int headingHalfPoints[6] = {48, 39, 33, 27, 24, 21};
+    bool headingBold[6] = {true, true, true, true, true, true};
+    bool headingItalic[6] = {};
+    int line = 312, bodyAfter = 160;
+    int headingBefore[6] = {280, 280, 280, 280, 280, 280}, headingAfter[6] = {120, 120, 120, 120, 120, 120};
+    std::string headingExtra[6];  // a CSS theme's border under a heading, its alignment
+    int quoteBorderEighths = 24;
 };
 
 // Latin and complex scripts in face, CJK in eastAsia. Without w:eastAsia
@@ -673,7 +693,8 @@ std::string runPropsXml(const DocxCtx& ctx, const RunProps& props) {
     if (props.strike) xml += "<w:strike/>";
     if (props.code && !props.isLink && !ctx.inlineCodeHex.empty())
         xml += "<w:color w:val=\"" + ctx.inlineCodeHex + "\"/>";
-    else if (!props.color.empty()) xml += "<w:color w:val=\"" + props.color + "\"/>";
+    else if (!props.color.empty() && !(props.code && props.emphasisColor))
+        xml += "<w:color w:val=\"" + props.color + "\"/>";
     if (props.code) xml += "<w:sz w:val=\"21\"/><w:szCs w:val=\"21\"/>";
     if (props.highlight && ctx.highlightBgHex.empty()) xml += "<w:highlight w:val=\"yellow\"/>";
     if (props.underline) xml += "<w:u w:val=\"single\"/>";
@@ -739,6 +760,9 @@ struct ParaProps {
     std::string extraRunProps;  // colored quote text etc.
 };
 
+// The width of a quote's bar, as the theme sets it (DocxCtx)
+int g_quoteBorderEighths = 24;
+
 std::string paraPropsXml(const ParaProps& props) {
     std::string xml;
     if (!props.styleId.empty()) {
@@ -750,8 +774,8 @@ std::string paraPropsXml(const ParaProps& props) {
                "\"/></w:numPr>";
     }
     if (!props.borderColor.empty()) {
-        xml += "<w:pBdr><w:left w:val=\"single\" w:sz=\"24\" w:space=\"12\" "
-               "w:color=\"" + props.borderColor + "\"/></w:pBdr>";
+        xml += "<w:pBdr><w:left w:val=\"single\" w:sz=\"" + std::to_string(g_quoteBorderEighths) +
+               "\" w:space=\"12\" w:color=\"" + props.borderColor + "\"/></w:pBdr>";
     }
     if (props.indentTwips > 0) {
         xml += "<w:ind w:left=\"" + std::to_string(props.indentTwips) +
@@ -763,6 +787,7 @@ std::string paraPropsXml(const ParaProps& props) {
 
 void walkBlocks(DocxCtx& ctx, const ElementPtr& elem, ParaProps props,
                 int listDepth);
+void emitDisplayMath(DocxCtx& ctx, const ElementPtr& elem, const ParaProps& props);
 
 // Inline content of one paragraph into `out`
 void walkInline(DocxCtx& ctx, const ElementPtr& elem, RunProps props,
@@ -781,19 +806,19 @@ void walkInline(DocxCtx& ctx, const ElementPtr& elem, RunProps props,
             }
             break;
         }
-        case ElementType::Emphasis: {
-            RunProps italic = props;
-            italic.italic = true;
-            for (const auto& child : elem->children) {
-                walkInline(ctx, child, italic, out);
-            }
-            break;
-        }
+        case ElementType::Emphasis:
         case ElementType::Strong: {
-            RunProps bold = props;
-            bold.bold = true;
+            RunProps emphasis = props;
+            (elem->type == ElementType::Strong ? emphasis.bold : emphasis.italic) = true;
+            // The theme's bold and italic colours (#310); a link keeps its own
+            const std::string& color = emphasis.bold && emphasis.italic ? ctx.boldItalicHex
+                                       : emphasis.bold ? ctx.boldHex : ctx.italicHex;
+            if (!color.empty() && !emphasis.isLink) {
+                emphasis.color = color;
+                emphasis.emphasisColor = true;
+            }
             for (const auto& child : elem->children) {
-                walkInline(ctx, child, bold, out);
+                walkInline(ctx, child, emphasis, out);
             }
             break;
         }
@@ -802,7 +827,7 @@ void walkInline(DocxCtx& ctx, const ElementPtr& elem, RunProps props,
         case ElementType::FootnoteReference: {
             std::string number = std::to_string(elem->level);
             std::string bookmark = "_tinta_fn_" + number;
-            RunProps ref = props; ref.superScript = true; ref.color = ctx.linkHex;
+            RunProps ref = props; ref.superScript = true; ref.color = ctx.linkHex; ref.emphasisColor = false;
             if (ctx.emittedFootnotes.insert(elem->level).second) {
                 out += "<w:bookmarkStart w:id=\"" + number + "\" w:name=\"" + bookmark + "\"/>";
                 out += "<w:r>" + runPropsXml(ctx, ref) + "<w:footnoteReference w:id=\"" + number + "\"/></w:r>";
@@ -817,7 +842,7 @@ void walkInline(DocxCtx& ctx, const ElementPtr& elem, RunProps props,
         case ElementType::Highlight: {
             RunProps mark = props;
             mark.highlight = true;
-            if (!ctx.highlightTextHex.empty()) mark.color = ctx.highlightTextHex;
+            if (!ctx.highlightTextHex.empty()) { mark.color = ctx.highlightTextHex; mark.emphasisColor = false; }
             for (const auto& child : elem->children) {
                 walkInline(ctx, child, mark, out);
             }
@@ -866,6 +891,7 @@ void walkInline(DocxCtx& ctx, const ElementPtr& elem, RunProps props,
                 RunProps wikiProps = props;
                 wikiProps.isLink = true;
                 wikiProps.color = ctx.linkHex;
+                wikiProps.emphasisColor = false;
                 for (const auto& child : elem->children) {
                     walkInline(ctx, child, wikiProps, out);
                 }
@@ -874,6 +900,7 @@ void walkInline(DocxCtx& ctx, const ElementPtr& elem, RunProps props,
                 RunProps linkProps = props;
                 linkProps.isLink = true;
                 linkProps.color = ctx.linkHex;
+                linkProps.emphasisColor = false;
                 linkProps.underline = true;
                 out += "<w:hyperlink r:id=\"rId" + std::to_string(rel) +
                        "\" w:history=\"1\">";
@@ -952,7 +979,10 @@ void walkInline(DocxCtx& ctx, const ElementPtr& elem, RunProps props,
         }
         case ElementType::RubyText:
             break;
-        case ElementType::MathInline: {
+        // A $$ equation in a list item or a cell keeps to the line, as on the
+        // page; it wrote nothing before (#314)
+        case ElementType::MathInline:
+        case ElementType::MathDisplay: {
             std::string png;
             float width, height, baseline;
             if (mathToPng(ctx.app, elem->text, false, png, width, height,
@@ -969,7 +999,8 @@ void walkInline(DocxCtx& ctx, const ElementPtr& elem, RunProps props,
             } else {
                 RunProps code = props;
                 code.code = true;
-                emitTextRun(ctx, "$" + elem->text + "$", code, out);
+                const std::string dollars = elem->type == ElementType::MathDisplay ? "$$" : "$";
+                emitTextRun(ctx, dollars + elem->text + dollars, code, out);
             }
             break;
         }
@@ -996,9 +1027,31 @@ void emitInlineRun(DocxCtx& ctx, const std::vector<ElementPtr>& run,
     ctx.body += "</w:p>";
 }
 
+// A $$ equation is a centred paragraph of its own, wherever it sits in the
+// paragraph, as on the page: inline, it drew nothing at all (#314)
 void emitParagraph(DocxCtx& ctx, const ElementPtr& elem,
                    const ParaProps& props) {
-    emitInlineRun(ctx, elem->children, props);
+    std::vector<ElementPtr> words;
+    auto flush = [&] {
+        auto blank = [](const ElementPtr& e) {
+            return !e || e->type == ElementType::SoftBreak ||
+                   (e->type == ElementType::Text && e->text.find_first_not_of(" \t\r\n") == std::string::npos);
+        };
+        while (!words.empty() && blank(words.front())) words.erase(words.begin());
+        while (!words.empty() && blank(words.back())) words.pop_back();
+        if (!words.empty()) emitInlineRun(ctx, words, props);
+        words.clear();
+    };
+    for (const auto& child : elem->children) {
+        if (child && child->type == ElementType::MathDisplay) {
+            flush();
+            emitDisplayMath(ctx, child, props);
+        } else {
+            words.push_back(child);
+        }
+    }
+    if (words.size() == elem->children.size()) emitInlineRun(ctx, elem->children, props);
+    else flush();
 }
 
 // Inline content that can stand in a block outside any paragraph
@@ -1023,6 +1076,8 @@ bool isInlineElement(ElementType type) {
         case ElementType::Strikethrough:
         case ElementType::Underline:
         case ElementType::MathInline:
+        case ElementType::Citation:
+        case ElementType::CrossReference:
             return true;
         default:
             return false;
@@ -1092,13 +1147,12 @@ bool emitPlantumlImage(DocxCtx& ctx, const std::string& source,
     // live theme through the shared role resolver, and hex6 matches
     // render.cpp's colorHexNoHash rounding, so the same fence hashes to the
     // same cache key in both places.
-    mermaidext::Prim colorPrim{};
     const std::string preambleText = plantuml::preamble(
         toUtf8(app.theme.fontFamily), 14.0f,
-        hex6(resolveDiagramRole(app, colorPrim, mermaidext::Role::Text)),
+        hex6(plantumlRoleColor(app, mermaidext::Role::Text)),
         app.theme.isDark,
-        hex6(resolveDiagramRole(app, colorPrim, mermaidext::Role::Fill)),
-        hex6(resolveDiagramRole(app, colorPrim, mermaidext::Role::Stroke)));
+        hex6(plantumlRoleColor(app, mermaidext::Role::Fill)),
+        hex6(plantumlRoleColor(app, mermaidext::Role::Stroke)));
     std::string sourceWithPreamble = source;
     // No @startuml anchor: nothing to render, emit the source unchanged.
     if (!plantuml::injectPreamble(sourceWithPreamble, preambleText))
@@ -1247,6 +1301,144 @@ std::string hexOfRgb(uint32_t rgb) {
     return buf;
 }
 
+// A display equation, centred; its \tag's number at a right tab (#314)
+void emitDisplayMath(DocxCtx& ctx, const ElementPtr& elem, const ParaProps& props) {
+    std::string png;
+    float width, height, baseline;
+    std::wstring tag;
+    if (!mathToPng(ctx.app, elem->text, true, png, width, height, baseline, &tag)) {
+        emitDiagramOrCode(ctx, "$$" + elem->text + "$$", "", props);
+        return;
+    }
+    int rel = addImageRel(ctx, "png", png);
+    long long cx, cy;
+    fitEmu(width, height, cx, cy);
+    if (tag.empty()) {
+        ctx.body += "<w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr><w:r>" + drawingXml(ctx, rel, cx, cy) + "</w:r></w:p>";
+        return;
+    }
+    // Centred between the A4 page's margins, the number at the right one
+    ctx.body += "<w:p><w:pPr><w:tabs><w:tab w:val=\"center\" w:pos=\"4819\"/>"
+                "<w:tab w:val=\"right\" w:pos=\"9638\"/></w:tabs></w:pPr>"
+                "<w:r><w:tab/></w:r><w:r>" + drawingXml(ctx, rel, cx, cy) +
+                "</w:r><w:r><w:tab/><w:t>" + xmlEscape(toUtf8(tag)) + "</w:t></w:r></w:p>";
+}
+
+// Strong's run properties, the theme's bold colour with them (#310)
+RunProps strongRun(const DocxCtx& ctx) {
+    RunProps strong;
+    strong.bold = true;
+    if (!ctx.boldHex.empty()) {
+        strong.color = ctx.boldHex;
+        strong.emphasisColor = true;
+    }
+    return strong;
+}
+
+// A numbered caption as Word numbers its own: the label's words, a SEQ
+// field for the number and the rest, "Figure " { SEQ Figure \* ARABIC } ":"
+// and the caption, so Word's table of figures and cross-references find
+// it. Tables count in a sequence of their own (Scholar). The field is
+// written in parts, as Word writes it: an update takes the code's bold.
+void emitNumberedCaption(DocxCtx& ctx, const ElementPtr& figure, const ElementPtr& caption, ParaProps props) {
+    props.styleId = "Caption";
+    const std::string number = std::to_string(figure->level);
+    std::string label;
+    if (!caption->children.empty() && caption->children[0]->type == ElementType::Strong) {
+        for (const auto& child : caption->children[0]->children)
+            if (child->type == ElementType::Text) label += child->text;
+    }
+    const size_t at = label.rfind(number);
+    if (at == std::string::npos) {
+        emitParagraph(ctx, caption, props);
+        return;
+    }
+    const RunProps strong = strongRun(ctx);
+    const std::string run = "<w:r>" + runPropsXml(ctx, strong);
+    ctx.body += "<w:p>" + paraPropsXml(props);
+    emitTextRun(ctx, label.substr(0, at), strong, ctx.body);
+    ctx.body += run + "<w:fldChar w:fldCharType=\"begin\"/></w:r>" + run +
+                "<w:instrText xml:space=\"preserve\"> SEQ " + (figure->language == "tbl" ? "Table" : "Figure") +
+                " \\* ARABIC </w:instrText></w:r>" + run + "<w:fldChar w:fldCharType=\"separate\"/></w:r>";
+    emitTextRun(ctx, number, strong, ctx.body);
+    ctx.body += run + "<w:fldChar w:fldCharType=\"end\"/></w:r>";
+    emitTextRun(ctx, label.substr(at + number.size()), strong, ctx.body);
+    for (size_t i = 1; i < caption->children.size(); i++) walkInline(ctx, caption->children[i], RunProps{}, ctx.body);
+    ctx.body += "</w:p>";
+}
+
+// A paper's title block in the styles Word and pandoc name (Title,
+// Subtitle, Author, Date, Abstract Title, Abstract), Affiliation and
+// Keywords, so a journal's template restyles it; the thanks a footnote
+// marked * on the title, as LaTeX's \thanks (docs/specs/scholar.md, phase 3)
+void emitTitleBlock(DocxCtx& ctx, const ElementPtr& properties) {
+    const paper::Front front = paper::read(properties->text);
+    if (!front.titleBlock()) return;
+    // A field's Markdown inline when it is a paragraph of text, else as written
+    auto inlineRuns = [&](const std::string& markdown, std::string& out) {
+        MarkdownParser parser;
+        const auto parsed = parser.parse(markdown);
+        if (parsed.success && parsed.root && parsed.root->children.size() == 1 &&
+            parsed.root->children[0]->type == ElementType::Paragraph) {
+            for (const auto& child : parsed.root->children[0]->children) walkInline(ctx, child, RunProps{}, out);
+        } else {
+            emitTextRun(ctx, markdown, RunProps{}, out);
+        }
+    };
+    auto paragraph = [&](const char* style, const std::string& markdown, const std::string& after = {}) {
+        ctx.body += std::string("<w:p><w:pPr><w:pStyle w:val=\"") + style + "\"/></w:pPr>";
+        inlineRuns(markdown, ctx.body);
+        ctx.body += after + "</w:p>";
+    };
+
+    std::string mark;
+    if (!front.thanks.empty()) {
+        // Above every footnote the document numbers
+        std::function<void(const ElementPtr&)> highest = [&](const ElementPtr& e) {
+            if (e->type == ElementType::FootnoteDefinition) ctx.thanksId = std::max(ctx.thanksId, e->level);
+            for (const auto& child : e->children) highest(child);
+        };
+        highest(ctx.app.root);
+        ++ctx.thanksId;
+        const std::string id = std::to_string(ctx.thanksId);
+        mark = "<w:r><w:rPr><w:vertAlign w:val=\"superscript\"/></w:rPr><w:footnoteReference "
+               "w:customMarkFollows=\"1\" w:id=\"" + id + "\"/><w:t>*</w:t></w:r>";
+        ctx.thanksXml = "<w:footnote w:id=\"" + id + "\"><w:p><w:r><w:rPr><w:vertAlign w:val=\"superscript\"/>"
+                        "</w:rPr><w:t>*</w:t></w:r><w:r><w:t xml:space=\"preserve\"> </w:t></w:r>";
+        inlineRuns(front.thanks, ctx.thanksXml);
+        ctx.thanksXml += "</w:p></w:footnote>";
+    }
+    paragraph("Title", front.title, mark);
+    if (!front.subtitle.empty()) paragraph("Subtitle", front.subtitle);
+    if (!front.authors.empty()) paragraph("Author", paper::joinAuthors(front.authors, front.lang));
+    for (const auto& institute : front.institutes) paragraph("Affiliation", institute);
+    if (!front.date.empty()) paragraph("Date", front.date);
+    const paper::Words& words = paper::wordsFor(front.lang);
+    if (!front.abstract.empty()) {
+        ctx.body += "<w:p><w:pPr><w:pStyle w:val=\"AbstractTitle\"/></w:pPr>";
+        emitTextRun(ctx, words.abstract, RunProps{}, ctx.body);
+        ctx.body += "</w:p>";
+        MarkdownParser parser;
+        const auto parsed = parser.parse(front.abstract);
+        ParaProps abstract;
+        abstract.styleId = "Abstract";
+        if (parsed.success && parsed.root) {
+            for (const auto& block : parsed.root->children) walkBlocks(ctx, block, abstract, 0);
+        }
+    }
+    if (!front.keywords.empty()) {
+        ctx.body += "<w:p><w:pPr><w:pStyle w:val=\"Keywords\"/></w:pPr>";
+        RunProps label;
+        label.bold = label.italic = true;
+        emitTextRun(ctx, std::string(words.keywords) + words.colon, label, ctx.body);
+        for (size_t i = 0; i < front.keywords.size(); i++) {
+            if (i) emitTextRun(ctx, words.between, RunProps{}, ctx.body);
+            inlineRuns(front.keywords[i], ctx.body);
+        }
+        ctx.body += "</w:p>";
+    }
+}
+
 void walkBlocks(DocxCtx& ctx, const ElementPtr& elem, ParaProps props,
                 int listDepth) {
     if (!elem) return;
@@ -1260,9 +1452,41 @@ void walkBlocks(DocxCtx& ctx, const ElementPtr& elem, ParaProps props,
             ctx.footnotes = elem->children;
             break;
         case ElementType::Properties:
+            emitTitleBlock(ctx, elem);
             break;
         case ElementType::Paragraph:
             emitParagraph(ctx, elem, props);
+            break;
+        case ElementType::Figure:
+            for (const auto& child : elem->children) {
+                if (child->type == ElementType::Caption && elem->level > 0) {
+                    emitNumberedCaption(ctx, elem, child, props);
+                } else {
+                    walkBlocks(ctx, child, props, listDepth);
+                }
+            }
+            break;
+        case ElementType::Caption: {
+            ParaProps caption = props;
+            caption.styleId = "Caption";
+            emitParagraph(ctx, elem, caption);
+            break;
+        }
+        case ElementType::Bibliography:
+            for (const auto& entry : elem->children) {
+                if (entry->type != ElementType::BibEntry) continue;
+                // The number column's label leads its entry's line
+                auto line = std::make_shared<Element>(ElementType::Paragraph);
+                if (!entry->text.empty()) {
+                    auto label = std::make_shared<Element>(ElementType::Text);
+                    label->text = entry->text + " ";
+                    line->children.push_back(label);
+                }
+                for (const auto& child : entry->children) line->children.push_back(child);
+                ParaProps reference = props;
+                reference.styleId = "Bibliography";
+                emitParagraph(ctx, line, reference);
+            }
             break;
         case ElementType::Heading: {
             int level = std::max(1, std::min(6, elem->level));
@@ -1363,7 +1587,12 @@ void walkBlocks(DocxCtx& ctx, const ElementPtr& elem, ParaProps props,
                         grand->type == ElementType::Paragraph ||
                         grand->type == ElementType::CodeBlock ||
                         grand->type == ElementType::BlockQuote ||
-                        grand->type == ElementType::Table;
+                        grand->type == ElementType::Table ||
+                        // An HTML block that holds a table (#325)
+                        (grand->type == ElementType::HtmlBlock &&
+                         std::any_of(grand->children.begin(), grand->children.end(), [](const ElementPtr& e) {
+                             return e->type == ElementType::Table;
+                         }));
                     if (grand->type == ElementType::Paragraph &&
                         !paragraphOpen) {
                         // First paragraph joins the numbered item itself
@@ -1407,9 +1636,13 @@ void walkBlocks(DocxCtx& ctx, const ElementPtr& elem, ParaProps props,
         case ElementType::HorizontalRule:
             ctx.body += "<w:p><w:pPr><w:pBdr><w:bottom w:val=\"single\" "
                         "w:sz=\"6\" w:space=\"1\" w:color=\"" +
-                        ctx.borderHex + "\"/></w:pBdr></w:pPr></w:p>";
+                        ctx.ruleHex + "\"/></w:pBdr></w:pPr></w:p>";
             break;
         case ElementType::Table: {
+            // A <caption> stands over its table
+            for (const auto& child : elem->children) {
+                if (child->type == ElementType::Caption) walkBlocks(ctx, child, props, listDepth);
+            }
             ctx.body +=
                 "<w:tbl><w:tblPr><w:tblW w:w=\"0\" w:type=\"auto\"/>"
                 "<w:tblBorders>"
@@ -1426,27 +1659,40 @@ void walkBlocks(DocxCtx& ctx, const ElementPtr& elem, ParaProps props,
                 "<w:insideV w:val=\"single\" w:sz=\"4\" w:color=\"" +
                 ctx.borderHex + "\"/>"
                 "</w:tblBorders></w:tblPr>";
-            size_t columns = 0;
-            for (const auto& row : elem->children)
-                if (row->type == ElementType::TableRow) columns = std::max(columns, row->children.size());
+            // A pipe table's first row is its header. A table written in
+            // HTML (#325) has the header cells it marks and cells over
+            // several columns (gridSpan) or rows: Word wants a cell in
+            // every row such a cell covers, merged into the one above
+            const TableGrid grid = tableGrid(*elem);
             ctx.body += "<w:tblGrid>";
-            for (size_t col = 0; col < columns; ++col) ctx.body += "<w:gridCol/>";
+            for (int col = 0; col < grid.colCount; ++col) ctx.body += "<w:gridCol/>";
             ctx.body += "</w:tblGrid>";
-            for (size_t rowIndex = 0; rowIndex < elem->children.size();
-                 rowIndex++) {
-                const auto& row = elem->children[rowIndex];
-                if (row->type != ElementType::TableRow) continue;
-                bool header = rowIndex == 0;
+            for (int r = 0; r < grid.rowCount; r++) {
                 ctx.body += "<w:tr>";
-                for (const auto& cell : row->children) {
-                    if (cell->type != ElementType::TableCell) continue;
+                for (int c = 0; c < grid.colCount;) {
+                    const int slot = grid.at(r, c);
+                    if (slot < 0) {
+                        ctx.body += "<w:tc><w:tcPr/><w:p/></w:tc>";
+                        c++;
+                        continue;
+                    }
+                    const TableGrid::Cell& at = grid.cells[(size_t)slot];
+                    const Element* cell = at.cell;
+                    const bool header = at.header;
                     ctx.body += "<w:tc><w:tcPr>";
+                    if (at.colSpan > 1) ctx.body += "<w:gridSpan w:val=\"" + std::to_string(at.colSpan) + "\"/>";
+                    if (at.rowSpan > 1) ctx.body += at.row == r ? "<w:vMerge w:val=\"restart\"/>" : "<w:vMerge/>";
                     if (header) {
                         ctx.body += "<w:shd w:val=\"clear\" "
                                     "w:color=\"auto\" w:fill=\"" +
                                     ctx.codeBgHex + "\"/>";
                     }
                     ctx.body += "</w:tcPr><w:p>";
+                    c += at.colSpan;
+                    if (at.row != r) {
+                        ctx.body += "</w:p></w:tc>";
+                        continue;
+                    }
                     std::string paraProps;
                     if (cell->align == 2) {
                         paraProps += "<w:jc w:val=\"center\"/>";
@@ -1475,22 +1721,9 @@ void walkBlocks(DocxCtx& ctx, const ElementPtr& elem, ParaProps props,
                 walkBlocks(ctx, child, props, listDepth);
             }
             break;
-        case ElementType::MathDisplay: {
-            std::string png;
-            float width, height, baseline;
-            if (mathToPng(ctx.app, elem->text, true, png, width, height,
-                          baseline)) {
-                int rel = addImageRel(ctx, "png", png);
-                long long cx, cy;
-                fitEmu(width, height, cx, cy);
-                ctx.body +=
-                    "<w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr><w:r>" +
-                    drawingXml(ctx, rel, cx, cy) + "</w:r></w:p>";
-            } else {
-                emitDiagramOrCode(ctx, "$$" + elem->text + "$$", "", props);
-            }
+        case ElementType::MathDisplay:
+            emitDisplayMath(ctx, elem, props);
             break;
-        }
         default:
             // Inline elements reaching block level wrap in a paragraph
             emitParagraph(ctx, elem, props);
@@ -1505,10 +1738,11 @@ void walkBlocks(DocxCtx& ctx, const ElementPtr& elem, ParaProps props,
 std::string stylesXml(const DocxCtx& ctx) {
     // Viewer pixel sizes: body 16, code 14, headings 32/26/22/18/16/14.
     // Word half-points are px * 1.5 at 96dpi.
-    const int headingSizes[6] = {48, 39, 33, 27, 24, 21};
+    const int* headingSizes = ctx.headingHalfPoints;
+    const std::string bodySize = std::to_string(ctx.bodyHalfPoints), codeSize = std::to_string(ctx.codeHalfPoints);
     const std::string bodyRun = rFontsXml(ctx.bodyFont, ctx.bodyEastAsia) +
         "<w:color w:val=\"" + ctx.textHex + "\"/>"
-        "<w:sz w:val=\"24\"/><w:szCs w:val=\"24\"/>";
+        "<w:sz w:val=\"" + bodySize + "\"/><w:szCs w:val=\"" + bodySize + "\"/>";
     // The Normal style repeats the defaults: Word in Chinese otherwise sets
     // CJK text in its own East Asian default, DengXian, rather than the
     // theme's face (#256)
@@ -1519,7 +1753,8 @@ std::string stylesXml(const DocxCtx& ctx) {
         "main\">"
         "<w:docDefaults><w:rPrDefault><w:rPr>" + bodyRun +
         "</w:rPr></w:rPrDefault><w:pPrDefault><w:pPr>"
-        "<w:spacing w:after=\"160\" w:line=\"312\" w:lineRule=\"auto\"/>"
+        "<w:spacing w:after=\"" + std::to_string(ctx.bodyAfter) + "\" w:line=\"" + std::to_string(ctx.line) +
+        "\" w:lineRule=\"auto\"/>"
         "</w:pPr></w:pPrDefault></w:docDefaults>"
         "<w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\">"
         "<w:name w:val=\"Normal\"/><w:rPr>" + bodyRun + "</w:rPr></w:style>";
@@ -1528,12 +1763,12 @@ std::string stylesXml(const DocxCtx& ctx) {
         xml += "<w:style w:type=\"paragraph\" w:styleId=\"Heading" + n +
                "\"><w:name w:val=\"heading " + n +
                "\"/><w:basedOn w:val=\"Normal\"/>"
-               "<w:pPr><w:keepNext/><w:spacing w:before=\"280\" "
-               "w:after=\"120\"/><w:outlineLvl w:val=\"" +
-               std::to_string(i) + "\"/></w:pPr><w:rPr>" +
+               "<w:pPr><w:keepNext/><w:spacing w:before=\"" + std::to_string(ctx.headingBefore[i]) +
+               "\" w:after=\"" + std::to_string(ctx.headingAfter[i]) + "\"/>" + ctx.headingExtra[i] +
+               "<w:outlineLvl w:val=\"" + std::to_string(i) + "\"/></w:pPr><w:rPr>" +
                (ctx.headingFont.empty() ? std::string()
                                         : rFontsXml(ctx.headingFont, ctx.headingEastAsia)) +
-               "<w:b/><w:color "
+               (ctx.headingBold[i] ? "<w:b/>" : "") + (ctx.headingItalic[i] ? "<w:i/>" : "") + "<w:color "
                "w:val=\"" + ctx.headingColors[i] + "\"/><w:sz w:val=\"" +
                std::to_string(headingSizes[i]) + "\"/><w:szCs w:val=\"" +
                std::to_string(headingSizes[i]) + "\"/></w:rPr></w:style>";
@@ -1543,7 +1778,53 @@ std::string stylesXml(const DocxCtx& ctx) {
            "<w:pPr><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"" +
            ctx.codeBgHex + "\"/><w:spacing w:after=\"160\"/></w:pPr>"
            "<w:rPr>" + rFontsXml(ctx.monoFont, ctx.monoEastAsia) +
-           "<w:sz w:val=\"21\"/><w:szCs w:val=\"21\"/></w:rPr></w:style>";
+           "<w:sz w:val=\"" + codeSize + "\"/><w:szCs w:val=\"" + codeSize + "\"/></w:rPr></w:style>";
+    // References with a hanging indent, and figure and table captions
+    // (Scholar), as Word names its own
+    xml += "<w:style w:type=\"paragraph\" w:styleId=\"Bibliography\">"
+           "<w:name w:val=\"Bibliography\"/><w:basedOn w:val=\"Normal\"/>"
+           "<w:pPr><w:spacing w:after=\"120\"/><w:ind w:left=\"720\" w:hanging=\"720\"/></w:pPr></w:style>";
+    xml += "<w:style w:type=\"paragraph\" w:styleId=\"Caption\">"
+           "<w:name w:val=\"caption\"/><w:basedOn w:val=\"Normal\"/>"
+           "<w:pPr><w:spacing w:after=\"200\"/></w:pPr>"
+           "<w:rPr><w:i/><w:sz w:val=\"20\"/><w:szCs w:val=\"20\"/></w:rPr></w:style>";
+    // A paper's title block (paper.h): Word's Title and Subtitle and
+    // pandoc's Author, Date, Abstract Title and Abstract, centred and set
+    // off as LaTeX sets them, for a journal's template to restyle
+    const std::string headingFace =
+        ctx.headingFont.empty() ? std::string() : rFontsXml(ctx.headingFont, ctx.headingEastAsia);
+    xml += "<w:style w:type=\"paragraph\" w:styleId=\"Title\">"
+           "<w:name w:val=\"Title\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/>"
+           "<w:pPr><w:keepNext/><w:spacing w:before=\"240\" w:after=\"120\"/><w:jc w:val=\"center\"/></w:pPr>"
+           "<w:rPr>" + headingFace + "<w:b/><w:color w:val=\"" + ctx.headingHex + "\"/>"
+           "<w:sz w:val=\"40\"/><w:szCs w:val=\"40\"/></w:rPr></w:style>";
+    xml += "<w:style w:type=\"paragraph\" w:styleId=\"Subtitle\">"
+           "<w:name w:val=\"Subtitle\"/><w:basedOn w:val=\"Title\"/><w:next w:val=\"Normal\"/>"
+           "<w:pPr><w:spacing w:before=\"0\" w:after=\"240\"/></w:pPr>"
+           "<w:rPr><w:b w:val=\"0\"/><w:sz w:val=\"30\"/><w:szCs w:val=\"30\"/></w:rPr></w:style>";
+    xml += "<w:style w:type=\"paragraph\" w:styleId=\"Author\">"
+           "<w:name w:val=\"Author\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/>"
+           "<w:pPr><w:keepNext/><w:spacing w:after=\"60\"/><w:jc w:val=\"center\"/></w:pPr>"
+           "<w:rPr><w:sz w:val=\"26\"/><w:szCs w:val=\"26\"/></w:rPr></w:style>";
+    xml += "<w:style w:type=\"paragraph\" w:styleId=\"Affiliation\">"
+           "<w:name w:val=\"Affiliation\"/><w:basedOn w:val=\"Author\"/><w:next w:val=\"Normal\"/>"
+           "<w:rPr><w:i/><w:color w:val=\"" + ctx.mutedHex + "\"/><w:sz w:val=\"22\"/><w:szCs w:val=\"22\"/>"
+           "</w:rPr></w:style>";
+    xml += "<w:style w:type=\"paragraph\" w:styleId=\"Date\">"
+           "<w:name w:val=\"Date\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/>"
+           "<w:pPr><w:keepNext/><w:spacing w:before=\"120\" w:after=\"240\"/><w:jc w:val=\"center\"/></w:pPr>"
+           "</w:style>";
+    xml += "<w:style w:type=\"paragraph\" w:styleId=\"AbstractTitle\">"
+           "<w:name w:val=\"Abstract Title\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Abstract\"/>"
+           "<w:pPr><w:keepNext/><w:spacing w:before=\"240\" w:after=\"60\"/><w:jc w:val=\"center\"/></w:pPr>"
+           "<w:rPr><w:b/><w:sz w:val=\"22\"/><w:szCs w:val=\"22\"/></w:rPr></w:style>";
+    xml += "<w:style w:type=\"paragraph\" w:styleId=\"Abstract\">"
+           "<w:name w:val=\"Abstract\"/><w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/>"
+           "<w:pPr><w:spacing w:after=\"120\"/><w:ind w:left=\"720\" w:right=\"720\"/></w:pPr>"
+           "<w:rPr><w:sz w:val=\"22\"/><w:szCs w:val=\"22\"/></w:rPr></w:style>";
+    xml += "<w:style w:type=\"paragraph\" w:styleId=\"Keywords\">"
+           "<w:name w:val=\"Keywords\"/><w:basedOn w:val=\"Abstract\"/><w:next w:val=\"Normal\"/>"
+           "<w:pPr><w:spacing w:after=\"360\"/></w:pPr></w:style>";
     xml += "<w:style w:type=\"character\" w:styleId=\"Hyperlink\">"
            "<w:name w:val=\"Hyperlink\"/><w:rPr><w:color w:val=\"" +
            ctx.linkHex + "\"/><w:u w:val=\"single\"/></w:rPr></w:style>";
@@ -1617,6 +1898,9 @@ bool exportDocxFile(App& app, const std::wstring& path) {
         ctx.headingColors[i] = theme.headingColors[i] ? hex6(*theme.headingColors[i]) : ctx.headingHex;
     if (theme.highlightBackground) ctx.highlightBgHex = hex6(*theme.highlightBackground);
     if (theme.highlightText) ctx.highlightTextHex = hex6(*theme.highlightText);
+    if (auto c = themeEmphasisColor(theme, true, false)) ctx.boldHex = hex6(*c);
+    if (auto c = themeEmphasisColor(theme, false, true)) ctx.italicHex = hex6(*c);
+    if (auto c = themeEmphasisColor(theme, true, true)) ctx.boldItalicHex = hex6(*c);
     D2D1_COLOR_F muted = theme.text;
     muted.a = 0.65f;
     ctx.mutedHex = dark ? "555555" : hexOver(muted, theme.background);
@@ -1632,10 +1916,60 @@ bool exportDocxFile(App& app, const std::wstring& path) {
     D2D1_COLOR_F border = theme.text;
     border.a = 0.25f;
     ctx.borderHex = dark ? "C8C8C8" : hexOver(border, theme.background);
+    ctx.ruleHex = theme.rule ? hex6(*theme.rule) : ctx.borderHex;
     ctx.accentHex = hex6(theme.accent);
     ctx.linkHex = hex6(theme.link);
     ctx.quoteBorderHex =
         dark ? "BBBBBB" : hex6(theme.blockquoteBorder);
+    // The theme's type: Word's half-points are px * 1.5 at 96 dpi, and its
+    // single line already holds a font's own leading, about 1.2 of its size
+    auto halfPoints = [](float px) { return std::max(2, (int)std::lround(px * 1.5f)); };
+    if (theme.bodySize > 0) ctx.bodyHalfPoints = halfPoints(theme.bodySize);
+    if (theme.codeSize > 0) ctx.codeHalfPoints = halfPoints(theme.codeSize);
+    for (int i = 0; i < 6; ++i) {
+        if (theme.headingSize[i] > 0) ctx.headingHalfPoints[i] = halfPoints(theme.headingSize[i]);
+        if (theme.headingWeight[i] > 0) ctx.headingBold[i] = theme.headingWeight[i] >= 600;
+        ctx.headingItalic[i] = theme.headingItalic[i];
+    }
+    if (theme.lineHeight > 0) ctx.line = std::clamp((int)std::lround(240.0f * theme.lineHeight / 1.2f), 240, 720);
+    // A CSS theme's own spacing, a heading's border and alignment, the code
+    // block's shading and the quote's bar (page_style.h); colours only on a
+    // light theme, as the paper is white
+    auto twips = [](float px) { return std::max(0, (int)std::lround(px * 15.0f)); };
+    if (const page::Style p = page::lookup(app, {"p"})) {
+        if (p.has(css::Prop::MarginBottom)) ctx.bodyAfter = twips(p->margin[2]);
+    }
+    static const char* const tags[6] = {"h1", "h2", "h3", "h4", "h5", "h6"};
+    for (int i = 0; i < 6; ++i) {
+        const page::Style h = page::lookup(app, {tags[i]});
+        if (!h) break;
+        if (h.has(css::Prop::MarginTop)) ctx.headingBefore[i] = twips(h->margin[0]);
+        if (h.has(css::Prop::MarginBottom)) ctx.headingAfter[i] = twips(h->margin[2]);
+        const css::Border& rule = h->border[2];
+        // (Heading separators, the setting, takes the line under the two top levels away here too)
+        if ((h.has(css::Prop::BorderBottomWidth) || h.has(css::Prop::BorderBottomStyle)) &&
+            rule.style != css::LineStyle::None && rule.width > 0 && (i >= 2 || app.headingRules)) {
+            const std::string color = !dark && h.has(css::Prop::BorderBottomColor) ? hex6(page::color(rule.color))
+                                                                                   : ctx.borderHex;
+            ctx.headingExtra[i] += "<w:pBdr><w:bottom w:val=\"single\" w:sz=\"" +
+                                   std::to_string(std::clamp((int)std::lround(rule.width * 6.0f), 2, 96)) +
+                                   "\" w:space=\"4\" w:color=\"" + color + "\"/></w:pBdr>";
+        }
+        if (h.has(css::Prop::TextAlign) && h->textAlign == css::TextAlign::Center) ctx.headingExtra[i] += "<w:jc w:val=\"center\"/>";
+        else if (h.has(css::Prop::TextAlign) && h->textAlign == css::TextAlign::Right) ctx.headingExtra[i] += "<w:jc w:val=\"right\"/>";
+    }
+    if (const page::Style pre = page::lookup(app, {"pre"}); pre && !dark && pre.has(css::Prop::BackgroundColor) &&
+                                                            pre->backgroundColor.a > 0) {
+        ctx.codeBgHex = hex6(page::color(pre->backgroundColor));
+    }
+    if (const page::Style quote = page::lookup(app, {"blockquote"})) {
+        const css::Border& bar = quote->border[3];
+        if (quote.has(css::Prop::BorderLeftWidth) || quote.has(css::Prop::BorderLeftStyle)) {
+            ctx.quoteBorderEighths = bar.style == css::LineStyle::None ? 0 : std::clamp((int)std::lround(bar.width * 6.0f), 2, 96);
+        }
+        if (!dark && quote.has(css::Prop::BorderLeftColor)) ctx.quoteBorderHex = hex6(page::color(bar.color));
+    }
+    g_quoteBorderEighths = ctx.quoteBorderEighths;
     ctx.bodyFont = xmlEscape(toUtf8(theme.fontFamily));
     ctx.monoFont = xmlEscape(toUtf8(theme.codeFontFamily));
     ctx.bodyEastAsia = xmlEscape(toUtf8(documentCjkFamily(app, theme.fontFamily)));
@@ -1650,7 +1984,7 @@ bool exportDocxFile(App& app, const std::wstring& path) {
     ParaProps rootProps;
     walkBlocks(ctx, app.root, rootProps, 0);
     std::string footnoteXml;
-    if (!ctx.footnotes.empty()) {
+    if (!ctx.footnotes.empty() || ctx.thanksId) {
         footnoteXml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
             "<w:footnotes xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" "
             "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" "
@@ -1674,7 +2008,7 @@ bool exportDocxFile(App& app, const std::wstring& path) {
             footnoteXml += "<w:footnote w:id=\"" + std::to_string(note->level) + "\">" + ctx.body + "</w:footnote>";
         }
         ctx.body = std::move(body);
-        footnoteXml += "</w:footnotes>";
+        footnoteXml += ctx.thanksXml + "</w:footnotes>";
     }
 
     std::string document =
@@ -1873,7 +2207,7 @@ bool plantumlOpaquePixels(App& app, const std::wstring& pngPath, UINT scale,
                           std::vector<BYTE>& pixels, UINT& outW, UINT& outH) {
     pixels.clear();
     outW = outH = 0;
-    if (!app.wicFactory || pngPath.empty() || scale == 0) return false;
+    if (!ensureWic(app) || pngPath.empty() || scale == 0) return false;
 
     IWICBitmapDecoder* decoder = nullptr;
     IWICBitmapFrameDecode* frame = nullptr;
@@ -2006,7 +2340,7 @@ bool copyPlantumlImageToClipboard(App& app, const std::wstring& pngPath, bool* h
 // Ctrl+V in the editor with a bitmap on the clipboard: encode it as PNG
 // into the given file (screenshots land beside the document)
 bool clipboardImageToPngFile(App& app, HWND hwnd, const std::wstring& path) {
-    if (!IsClipboardFormatAvailable(CF_BITMAP) || !app.wicFactory) {
+    if (!IsClipboardFormatAvailable(CF_BITMAP) || !ensureWic(app)) {
         return false;
     }
     if (!openClipboard(hwnd)) return false;

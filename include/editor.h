@@ -2,10 +2,16 @@
 #define TINTA_EDITOR_H
 
 #include "app.h"
+#include "live_text.h"
 #include <windows.h>
 
 // Mode transitions
 void enterEditMode(App& app);
+// The view Markdown files open in (#322). A file just opened goes to the
+// editor, on the page or on its source, when the setting asks for one;
+// openModeApplies says whether the file in the window is one it takes.
+bool openModeApplies(const App& app);
+void applyOpenMode(App& app);
 // Ctrl+N quick note: edit mode on an untitled empty buffer with no backing
 // file; the first save routes through the classic Save As dialog
 void enterQuickNoteMode(App& app);
@@ -13,6 +19,8 @@ void enterRecoveredDraft(App& app, HWND hwnd, const std::string& content,
                          const std::string& origPath);
 void exitEditMode(App& app);
 void setEditorReadingPreview(App& app, bool reading);
+// The Read pill's words, with the shortcut that reads where it is shown
+std::wstring editorReadingButtonLabel(const App& app);
 // The Read button (#236) fades in for a hint session's intro and while the
 // pointer rests on it, and is hidden and click-through otherwise (#245)
 D2D1_RECT_F editorReadingButtonRect(const App& app);
@@ -34,11 +42,34 @@ void editorPasteAtCarets(App& app, HWND hwnd, const std::wstring& paste);
 // Editor input handlers
 void handleEditorKeyDown(App& app, HWND hwnd, WPARAM wParam);
 void handleEditorCharInput(App& app, HWND hwnd, WPARAM wParam);
+// The citation list under the source's caret (docs/citations.md), Live's
+// popup kept for the source: typing a key after an @ opens it. Its keys
+// come before the editor's (Up and Down choose, Enter or Tab put the key
+// in, Esc closes it): true when it took one. After each key and character
+// it follows the caret, narrowed, kept or put away; only `typed` text opens it
+bool editorCompletionKeyDown(App& app, HWND hwnd, WPARAM key);
+void editorCompletionFollow(App& app, bool typed);
+const LiveText& editorCompletion(const App& app);
+// Drawn over the editor and the page; a press on a row puts its key in, a
+// press elsewhere puts it away and goes on (false)
+void renderEditorCompletion(App& app);
+bool editorCompletionMouseDown(App& app, HWND hwnd, int x, int y);
+bool editorCompletionMouseMove(App& app, HWND hwnd, int x, int y);
+// The rail's Cite button: Zotero's picker through Better BibTeX when it
+// runs, else [@ typed and the list open. The picker's answer arrives as
+// WM_APP_ZOTERO and goes in at the caret of the document that asked
+void editorCite(App& app, HWND hwnd);
+void editorCiteAnswer(App& app, HWND hwnd, WPARAM request, LPARAM answer);
 void editorPositionImeWindow(App& app, HWND hwnd);
 void handleEditorMouseDown(App& app, HWND hwnd, int x, int y);
 void handleEditorMouseUp(App& app, HWND hwnd, int x, int y);
 void handleEditorMouseMove(App& app, HWND hwnd, int x, int y);
+// A held finger extends the original word, without arming a text drag.
+void editorTouchSelection(App& app, int x, int y, bool begin);
 void handleEditorMouseWheel(App& app, HWND hwnd, float delta);
+// Pans long unwrapped lines by dx, as far as the widest reaches (#314):
+// the horizontal wheel and Shift+wheel. False with nothing to pan.
+bool editorScrollHorizontally(App& app, HWND hwnd, float dx);
 // A dragged selection (#289): TIMER_EDITOR_DRAG_SCROLL scrolls the editor
 // while the pointer is past its top or bottom edge; Esc, a lost capture or
 // a cancelled mode put the drag away and leave the text as it was
@@ -71,8 +102,13 @@ void saveEditorFileAs(App& app, HWND hwnd);
 // Ctrl+Shift+S anywhere: editor writes the buffer to a new path, viewer
 // copies the viewed file; the tab follows the new name either way
 void saveFileAs(App& app, HWND hwnd);
-// Unsaved-changes dialog outcome: 1 save+exit, 2 discard, 3 keep editing
+// Unsaved-changes dialog outcome: 1 save+exit, 2 discard, 3 keep editing.
+// Asking about a file changed on disk (#311): 1 reload, 2 and 3 keep mine
 void confirmExitAction(App& app, HWND hwnd, int action);
+// The open file as it is on disk now, into the editor: what changed is
+// replaced as one step Ctrl+Z takes back, the caret kept in the text
+// around it, and the buffer is clean. False when the file cannot be read.
+bool editorReloadFromDisk(App& app, HWND hwnd);
 
 // Editor reparse (called from timer)
 // Exports need the current buffer even when the preview pane is hidden.
@@ -82,9 +118,25 @@ void editorReparse(App& app, bool force = false);
 void editorReplaceRangeExternal(App& app, size_t start, size_t end,
                                 const std::wstring& repl);
 void editorMarkDirtyAndReparse(App& app);
+// The Live editor's edits, in order, as one undo step (a character typed
+// runs on like typing in the source), then its caret and selection
+void editorApplyLiveEdits(App& app, const std::vector<LiveText::Change>& changes, size_t caret, size_t anchor);
+// Ctrl+Z and Ctrl+Y, for the Live editor
+void editorUndoRedo(App& app, bool redo);
+// Puts the source's caret in view (back from Live)
+void editorRevealCaret(App& app);
+// Ctrl+V at the source's caret: a screenshot saves as a PNG beside the
+// document, a spreadsheet's range becomes a table unless `raw` (Shift)
+void editorPasteClipboard(App& app, HWND hwnd, bool raw);
+// The fenced templates the rail's flyout and Live's slash menu insert:
+// 0 flowchart, 1 sequence, 2 class, 3 state, 4 gantt, 5 pie, 6 an empty
+// Mermaid block, 7-9 PlantUML sequence, class and activity, 10 mind map
+const wchar_t* diagramTemplate(int kind);
 
 // Editor search
 void performEditorSearch(App& app);
+// The same when the text has changed since the matches were found
+void editorSearchRefresh(App& app);
 void scrollEditorToMatch(App& app);
 // Find & replace (#121): replace the current match / every match with
 // App::replaceText; each hunk is one undo entry

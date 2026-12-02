@@ -1,5 +1,178 @@
 # Changelog
 
+## [v4.1.4] - 2026-12-02
+
+Tinta is now even faster.
+
+### Added
+- `uiFont=` in `settings.ini` names an installed face for the interface's own text: tabs, menus, the contents and folder panels, Settings and the start page, which are in Segoe UI otherwise. With a document font of your own in a theme, the window can be set in the same face, and a face that has Chinese, Japanese or Korean draws the interface's too. It is read at start, and a face that is not installed is passed over. Suggested by @Maybe12333 (#343)
+
+### Changed
+- Tinta is now even faster. From the start of the process to the first frame drawn, median of 11 launches on one machine:
+
+  | Document | v4.1.3 | v4.1.4 | Faster |
+  | --- | ---: | ---: | ---: |
+  | Start page | 92 ms | 62 ms | 1.5x |
+  | Small Markdown file | 96 ms | 59 ms | 1.6x |
+  | Tinta's README | 94 ms | 62 ms | 1.5x |
+  | 10,000 paragraphs | 253 ms | 104 ms | 2.4x |
+  | A table of 4,000 rows | 545 ms | 175 ms | 3.1x |
+  | A code block of 10,000 lines | 447 ms | 65 ms | 6.9x |
+
+  Seven system libraries load before the window is up where fourteen did; the others, COM and the image decoder wait until after the first frame or until they are needed. The parser notes what a document holds, so the passes over things it does not have are skipped. A long table or code block is laid out from the part the window shows, and the rest after the first frame. The Release build is compiled with whole-program optimisation, and its rarely run modules for size. Special thanks to Gemini Neon for the amazing optimization work. (#344)
+- A long document takes far less memory. The reading view kept every run of text shaped for as long as the document was open, about 19 KB a run: a file of 12,000 short sections held 2 GB. Past some 4,000 runs, the ones far from the window now let that go and take it up again when they are scrolled to or printed: the same file holds 265 MB, and one a tenth its size 90 MB where it held 230. Short documents are as they were, and so is the first frame. Reported by @ZhiShan-zh (#340)
+- The + button at the end of the tab strip opens the start page in a new tab, as Ctrl+T does, instead of an empty note in the editor. A recent file can be picked from a new tab, and New document (N) on the start page still starts an untitled note; Ctrl+N starts one too. By @suhailmahmood (#336, #339)
+
+### Fixed
+- The HTML export colours code as the page does. A code block was written as plain text under every theme, built-in or your own, though a CSS theme's sheet with its `.token` rules was in the page. Each token is now in a span of its class (`token keyword`, `string`, `comment`, `number`, `function`, `class-name`, `control`) and the page carries the colours Tinta draws them in. A block's text is unchanged. Reported by @fuba82 (#341)
+
+## [v4.1.3] - 2026-11-21
+
+### Added
+- Middle-click autoscroll: a click of the mouse wheel on the page or on the editor's text leaves a mark, and the view scrolls towards the pointer, faster the further the pointer is from the mark and not at all while it rests on it. A page wider than its window goes sideways the same way. Any click, any key or the wheel ends it; with the wheel kept down and dragged, it ends where the button is let go. It works in the reading view, on the page beside the editor, in Live and on the source's text; a tab still closes with a middle click and a sheet still pans. `middleClickScroll=0` in `settings.ini` turns it off. Suggested by @fengctm (#331)
+- F3 and Shift+F3 go to the next and the previous search match, from the find bar or from the text beside it. With the bar closed, F3 opens it again on the word searched last, at the match after the one it was closed on. A command bound to F3 in a Custom shortcut profile keeps the key. Requested by @stmuecke (#335)
+- Ctrl+PgDn and Ctrl+PgUp go to the next and the previous tab, as Ctrl+Tab and Ctrl+Shift+Tab do, from the reading view and from the editor. Requested by @stmuecke (#334)
+
+### Changed
+- The theme editor's font list names each family in the interface's language where the font has such a name, as Windows' own font lists do: 微软雅黑 for Microsoft YaHei in a Chinese interface, and likewise in Japanese and Korean. The list is sorted as that language sorts. A theme still keeps the family's English name, and one written by hand may use either. Reported by @evitca (#332)
+- Tinta starts faster: the first frame of a small file is drawn in 54 ms where it took 64, and a file with a 10,000-line code block in 224 ms where it took 455. The software renderer is set up beside the window, four system libraries load when they are first needed, and equal pieces of a code block share one layout. (#329)
+
+### Fixed
+- In Source, Ctrl+Backspace deleted nothing and typed an invisible character into the text and, with the next save, into the file: the count of characters went up with every press. Ctrl+Backspace and Ctrl+Delete now delete the word before and after the caret, at every caret, and no further than the caret's line. A note on the page had the same fault. Files the key was used in before may still hold those characters. Reported by @Fallgrim (#330)
+
+## [v4.1.2] - 2026-11-19
+
+### Added
+- Tables written in HTML are drawn as tables: `<table>`, `<thead>`, `<tbody>`, `<tfoot>`, `<tr>`, `<th>`, `<td>` and `<caption>`, with `rowspan` and `colspan`, rows left without a `</tr>` and `<br>` in a cell. Their tags were dropped, so the cells' text ran together and lay over the paragraph after it. The HTML export keeps the joined cells and Word gets them as merged cells. A cell holds inline content, as a pipe table's does, and such a table is not edited in place. Reported by @suhail-enosis (#325)
+- Long lines in code blocks wrap at the block's edge, at a space or inside a word that has none, and keep their colours over the rows. Selecting, copying and searching see one line. A block grew as wide as its longest line and the page scrolled sideways with it. Print and PDF wrap too, where a block with a long line was shrunk whole to fit the paper, and the HTML export's `pre` wraps. Settings > Appearance > Wrap long lines in code blocks turns it off; `settings.ini` keeps it as `wrapCode=`. Reported by @TiegenFang (#324)
+- Settings > General > Reopen tabs from last time. Off, a file opened from Explorer opens alone and a launch with no file shows the start page; pinned tabs still come back, and files opened afterwards join the window as tabs as before. `settings.ini` keeps it as `reopenTabs=`, and on is how it was. Requested by @aweib888 (#323)
+
+### Changed
+- Typing in Source with word wrap on is about twenty times faster in a long document: 30,000 wrapped lines took 142 ms a key and take 6. Only the lines a key changes are measured again. (#328)
+- A document with many centred or right-aligned table cells is laid out faster, 10,000 small tables in 0.8 s where they took 2.3 s. (#328)
+
+### Fixed
+- A flowchart subgraph is laid out along its own `direction`: in a `flowchart LR` the steps of a group with `direction TB` ran left to right. As in Mermaid, a subgraph with a node linked to the outside takes its parent's direction. The boxes of neighbouring groups no longer run into each other. Reported by @JiangHe12 (#326)
+- In `bash`, `sh`, `zsh` and `python` code blocks `//` and `/*` do not start a comment: a URL, a path, a glob or a floor division coloured the rest of its line as one, and `ls /opt/*` the lines after it. By @sudowardo (#327)
+- A code block over a page break printed the row at the break twice, at the foot of its page and again over the top margin of the next. Print, the PDF export and the preview all showed it.
+- A printed page is clipped to its text: a code block's card, a table's bands, a quote's bar and a diagram cut by a page break ran on through the margins to the paper's edge. A break no longer leaves a box's top edge or a table band alone on a page.
+- In an HTML block, runs of spaces and line breaks read as one space, so a `<div>` or `<p>` written over several lines is one paragraph, and `&lt;`, `&gt;`, `&amp;`, `&quot;`, `&apos;`, `&nbsp;` and numbered references are the characters they name.
+
+## [v4.1.1] - 2026-11-14
+
+### Added
+- Settings > Editor > Open Markdown files in: Reading, Live or Source. With Live or Source a Markdown file comes up in the editor however it is opened (Explorer, Ctrl+O, a drop, the folder browser, a link, a session's tabs), at the place it was left at. A tab stays in the view it was left in and `Esc` still returns to the reading view; a find result is read, with its match on the page. Diagrams, text files and sheets open as before. `settings.ini` keeps the choice as `openMode=reading`, `live` or `source`. Requested by @Scawer132 (#322)
+
+### Fixed
+- Ctrl+Insert, Shift+Insert and Shift+Delete copy, paste and cut wherever Ctrl+C, Ctrl+V and Ctrl+X do: the source editor, Live, the find and replace fields, table cells, sheets, review notes, the folder browser's path field and the reading view. Shift+Insert pasted nothing outside Live, and Shift+Delete deleted the selection without keeping it. With nothing selected Shift+Delete does nothing now, as Ctrl+X does. Reported by @tferi99 (#320)
+- A word typed into the find bar stands on the bar's line whatever font draws it. Chinese in a face set with `cjkFont=`, and Thai, Hindi, Burmese and Javanese, stood low with their feet cut off. Reported by @TiegenFang (#319)
+- With the find bar open, a drag on the page selects text in Source, in Live and in the reading view, and the editor keeps its own pointer beside the bar; the drag selected nothing. A click on Live's page gives the keyboard back to the page. Reported by @TiegenFang (#319)
+- In Live the find bar stands over the middle of the page; it was a sliver beside the tool rail since 4.0.0.
+
+## [v4.1.0] - 2026-11-11
+
+### Added
+- Citations. Name a BibTeX, BibLaTeX, CSL-JSON or CSL YAML library in the front matter, or write the references there, and cite in pandoc's syntax (`[@doe2024, p. 4]`, `@doe2024 says`). Citations and the list of references are set in APA, Chicago, IEEE, Nature or GB/T 7714, or any `.csl` style, note styles as footnotes; a citation shows its reference on hover and goes to it on a click, and a key that is not in the library shows in the warning colour. Figures, tables, equations and sections number themselves and `@fig:id`, `@tbl:id`, `@eq:id` and `@sec:id` refer to them, as pandoc-crossref does. HTML, Word and PDF keep all of it, and pandoc exports get `--citeproc`. See [Citations, figures and tables](docs/citations.md)
+- Citing as you write. In the editor, `[@` lists the library's keys by author, year and title, `@fig:` the document's figures, and the tool rail's Cite button opens Zotero's picker through Better BibTeX. A library saved by another program is read again.
+- Papers. A front matter in pandoc's variables (`title`, `author`, `abstract`, `keywords`, `classoption: twocolumn`, `papersize`, `fontsize`) prints as a journal sets a manuscript: a title block, two columns, page numbers and running heads, chosen in the print preview too. Word gets Title, Author and Abstract styles and captions numbered with fields it updates.
+- CSS themes. A `.css` file in the `themes` folder is a theme: real selectors and cascade, variables, `oklch()`, `color-mix()`, and `light-dark()` for one sheet that follows Windows. Every element takes its own rules, from margins, borders, round corners and justified text to list markers, counters, generated content and fonts loaded with `@font-face`, on screen, on paper and in Word. `--ui-*` variables colour the window and `--mermaid-*` the diagrams, a `tinta.css` styles one folder's documents, and `cssclasses` in the front matter names classes for a page. Saving a sheet restyles the window, its mistakes are reported with their lines, and Ctrl+Alt+click on the page shows which rules style what. Settings > Appearance > Import takes a Typora or Obsidian theme. [THEMES.md](THEMES.md) is the short guide and [CSS themes](docs/css-themes.md) the reference
+- Ctrl+Shift+T reopens the tab closed last, with its place, its scroll and any unsaved text, and again for the one before; tabs closed in one sweep come back together. A tab's menu lists the last five closed tabs by name.
+
+### Changed
+- The ten built-in themes are one design in ten palettes: headings in Segoe UI Variable Display with a hairline under the first two levels, code blocks with round corners and an edge, inline code on a chip, callouts on a tint, tables with lines across only, quotes in softer ink, and links, code and syntax colours that read at 4.5 to 1 or more. Each is a CSS file inside Tinta, and a sheet of your own can start from one with `@import "Paper"`.
+- A theme made in the colour editor from a built-in theme keeps that theme's new design. Themes already in `themes.ini` keep the look they had. Each `themes.ini` theme is also written as a CSS file in the `themes` folder, which follows it until it is edited by hand, and the theme in use is remembered by its name.
+- Settings is grouped: each page has two or three groups under small labels, a setting's description is smaller and softer than its name, and Follow Windows theme stands with Themes. A page taller than the window scrolls with the wheel, where its last settings could not be reached (Appearance did not fit a 1080p screen at 150%). In a narrow window the sections go across the top.
+- The theme chooser's cards have one size and its columns scroll. With many themes the cards shrank until each name lay over its sample. It opens with the theme in use in sight.
+- The menus of the reading view, the tabs and the two editors look alike: one row height, padding, corner and type. The shortcut list (F1) stands in two columns where the window is wide enough. Contents, the folder browser and the search results have slightly taller rows, and no label, footer or badge in the interface is smaller than 11.
+- The window has an edge: a hairline in the theme's own colour around it, where a dark window on a dark desktop had none. The same line parts the tab row from the page, the chosen tab has an edge in place of its shadow, a thin line stands between tabs at rest, and tab names, the + and the window's buttons stand on one line; a name used to drop by 2 when its tab was left.
+- Letters are smoothed for the monitor the window is on, with that monitor's ClearType settings, and follow the window to another monitor. Tinta used the primary monitor's for every screen.
+- A line through struck text runs through the middle of the letters.
+- Settings > Appearance > Heading separators also takes away a CSS theme's own line under level 1 and 2 headings.
+
+### Fixed
+- After the interface language is changed to Chinese, Japanese or Korean, the editors' menus and the other text made before the change take that language's fonts at once; they kept the old ones until Tinta was started again.
+
+## [v4.0.3] - 2026-11-10
+
+### Added
+- Sections fold. In the reading view an arrow beside a heading folds everything under it up to the next heading of its level or above; a right click on it folds or unfolds all. Contents, links and Find open the folds around what they go to. Settings > Appearance > Fold sections turns it off, or opens every document folded. Requested by @Ra0EL (#316)
+
+### Changed
+- A click on a link asks before it opens a program, a script, a shortcut, a file on another server than the document's, or another app's own address such as `ms-settings:` or `obsidian://`, and shows the target in full. Web addresses, mail and documents open at once, as before. A name alone is a file beside the document, never a program found along PATH. The same holds in Live and for a sheet's link and file cards. Relative links to PDFs and other documents, and links with letters outside the system's code page, now open.
+
+### Fixed
+- The tool rail stays in place while tabs open, close and switch in the editor; it used to slide out and back in, and the tab strip and the page jumped beside it. Reported by @Fallgrim (#317)
+- A double- or triple-click above a table with styled or wrapping cells selects the word or line clicked; it took one from another line, or from the table's header. Reported by @shinfd (#318)
+- `themes.ini` reads `bold=`, `italic=`, `bolditalic=`, `selection=` and `hr=` with a note after the colour, with spaces around the `=` and in any case, and applies a saved change while Tinta runs. Reported by @Fallgrim (#310)
+- Live answers at once in a table, a list or a code block of thousands of lines. Every key laid the whole block out again: a letter typed in a table of 5,000 rows took over four seconds, and takes three milliseconds.
+- Scrolling stays smooth in a long document with Find open on a common letter, or with everything selected; every frame measured every match and every selected line of the document.
+- Find, the Contents filter, the results panel, `[[wiki links]]` and Live's menus match letters in either case in every alphabet, so `über` finds `Über` and `привет` finds `Привет`; only A to Z did.
+- Closing the window while the print preview shows over unsaved edits asks about them. It closed without a word, and took the recovery draft with it. A change on disk, a closed tab and a file opened from outside are asked about under the preview too.
+- "Create this file?" from a missing file's link opens a file that is there after all instead of emptying it: one saved since the page was drawn, or one on another server.
+- Deleting or changing a review note after an edit was saved changes that note and nothing else; it wrote over whatever stood where the note's comment had been. A note written into a file with Windows line endings keeps them; every line of the file was rewritten with Unix ones.
+- In the Source editor, Find's marks and Replace follow the text when it changes with the bar open. A button of the tool rail or a change on disk left them behind, and Replace then changed the wrong words or ended Tinta.
+- An equation with accents or brackets nested deep opens at once; thirty `\bar` in a row, or 25 pairs of `\left(` and `\right)`, stopped the window.
+- A file with thousands of tags written as closing themselves (`<b/>`) opens; it ended Tinta.
+- Sheets: a `.smd` cut short inside its canvas opens read-only instead of being saved over as an empty sheet; Tidy and Compile no longer hang on two groups with the same box; a pasted flowchart's link from a card to itself leaves the other arrows their heads; and a sheet larger than its window no longer redraws itself sixty times a second while it stands still.
+- A page with more or larger pictures than the image cache holds keeps them: they were decoded again at every step of a window resize, and pictures from the web were fetched again without end.
+- In Live, a paragraph that begins with a code span written with three backticks is a paragraph; everything under it turned into one code block that showed twice and could not be clicked into.
+
+## [v4.0.2] - 2026-11-03
+
+### Added
+- Pinned tabs. Pin tab in a tab's menu moves it to the start of the row, after the other pinned tabs, and shrinks it to its name's first letter with no close button. Pinned tabs stay in view while the others scroll, Close all but this, left and right leave them open, and the session keeps them. The title bar's pin is now remembered, so a window left on top opens on top. Requested by @Fallgrim (#312)
+- Equation numbers: `\tag` sets an equation's number at the right of its line, or under it when the line is full, and `\eqref` and `\ref` give the number of the equation whose `\label` they name, in the reader and the HTML and Word exports. `\notag` and `\nonumber` are accepted. Requested by @TiegenFang (#314)
+- With wrapping off, a scrollbar runs along the foot of the source editor while lines run past it. It can be dragged and its track clicked, and the horizontal wheel pans the lines. Requested by @TiegenFang (#314)
+- `mathFont=` in `settings.ini` names an installed face for equations, such as Latin Modern Math, and `cjkFont=` one that comes first for a document's Chinese, Japanese and Korean letters, as when Microsoft YaHei UI's bold looks too heavy. Both are read at start. Requested by @TiegenFang (#314)
+
+### Changed
+- Source and Live follow a file another program changes, as the reader does. With nothing unsaved they take the new text, keeping the caret, in one step Ctrl+Z takes back; with unsaved edits, Changed on disk asks to Reload or Keep mine, as Notepad++ does. Save and exit used to write over the other program's text. Requested by @QuamerX (#311)
+- Each level of a bullet list has its own bullet, a disc, a circle, then a square, set closer to its text, on the page, in print and in Live. In Live, Tab takes an item one level in, under the item before it, and Shift+Tab undoes it; after a nested list Tab used to take it several levels in. Live's highlight covers the line being typed in instead of the whole list. Requested by @Fallgrim (#315)
+
+### Fixed
+- A double-click in Source takes whole words in every script, Turkish, Greek and Cyrillic included, and so do Ctrl+Left/Right, Ctrl+Backspace/Delete and Ctrl+D; only ASCII letters and digits counted as word characters. A drag after a double- or triple-click grows the selection by words or lines, as it does in Live. Reported by @Fallgrim (#313)
+- A selection over bold, italic, links and code is one even band: the reader left a dark seam beside each, and Live a brighter strip at each hidden mark. In Live, the lines a growing selection reaches stay as the page shows them instead of showing their Markdown and reflowing under the pointer. Reported by @Fallgrim (#313)
+- Two `$$` equations in a row are two equations; the second ran on as source. A `$$` equation inside a paragraph stands on its own line, and Word exports include `$$` equations, which they used to leave out. Reported by @TiegenFang (#314)
+- An inline `$` equation closes before a letter, as in pandoc, so `$R=50\,\mu$m，$\gamma$` is two equations; it used to run on to the next `$`. A `$` after a space or before a digit still closes nothing, so prices stay text. Reported by @TiegenFang (#314)
+- Equations set signs, brackets and accents as TeX does: a sign after an opening bracket, a relation or a comma is unary, brackets and superscripts keep clear of slanted letters, and accents such as the tilde sit on their letter instead of floating above it. Reported by @TiegenFang (#314)
+
+## [v4.0.1] - 2026-11-02
+
+### Added
+- Themes can colour bold and italic text, the selection and horizontal rules. `bold=`, `italic=` and `bolditalic=` in `themes.ini` colour emphasised text on the page, in Live and Source and in the HTML and Word exports, while links and inline code keep their own colours. `selection=` tints the selection in the reading view, Source and Live, and `hr=` colours rules, the footnotes' rule included. Each key is optional, and a theme without them looks as before. See [Theme colours](docs/theme-colours.md). Requested by @Fallgrim (#310)
+
+### Changed
+- In Live, Ctrl+E shows the page as the reader draws it, edits not yet saved included, and Ctrl+E there goes back to the caret. In the reader, Ctrl+E opens the editor, as E does. Source keeps Ctrl+E for its preview pane, Ctrl+Shift+E still reads from either editor, and the Read pill and Help list the keys. Requested by @Fallgrim (#308)
+
+### Fixed
+- Live's scrollbar lights up under the pointer and can be dragged; pressing it used to move the caret and select text. After switching to Source and back, the wheel and Down no longer pull Live's page back to where it was. Reported by @go4399 (#307)
+- Live sometimes missed the switch to a document opened after leaving the editor, and showed that document's text from the caret on as Markdown being typed
+- The Microsoft Store logos are drawn from the full-size icon at each display scale. They had been enlarged from a small icon, which left them soft with a white halo, and on displays above 100% Windows enlarged them again. Reported by @Fallgrim (#309)
+- Strikethrough and highlight wrap bold, italic, links, code and images, as GitHub's strikethrough does; `~~**bold**~~`, `==*italic*==`, ``~~`code`~~`` and `==[a link](x)==` used to show their `~~` and `==` as text. As on GitHub, a `~~` or `==` with a space just inside it stays text, so `x ~~ y ~~ z` and `a == b == c` are no longer struck or marked, and an escaped `\~`, `\=` or `\^` stays a plain sign. A code chip inside a strikethrough is struck through like the text around it
+
+## [v4.0.0] - 2026-11-01
+
+Two new ways to work, both experimental: Live, a WYSIWYG editor that writes on the page as it reads, and Sheets, an infinite canvas of Markdown notes. Suggestions for improving them are very welcome.
+
+### Added
+- Live, a WYSIWYG editor (experimental): the page as the reading view lays it out, with the Markdown showing only in the blocks being typed in. It edits the same text as Source, byte for byte and with the same undo; the pill on the edit rail or Ctrl+/ switches between them, and the choice is remembered. Typing continues lists, tasks, quotes and tables, a slash menu makes every block Tinta draws, a format bar sits over selected words, a right-click menu offers what is under the pointer, and a held finger selects words. See [Live](docs/live-editor.md)
+- Sheets, an infinite canvas of notes (experimental): a `.smd` file whose cards are Markdown notes in the sheet's folder, joined by arrows and gathered in groups. Semantic zoom, keyboard mind mapping, a folder watched for new, renamed and missing notes, ghost lines for the links in the notes, lanes that write front matter, compiling into one document, presenting and tidying along the arrows, Mermaid flowcharts in and out, find and spotlight. Cards are typed in with Live's engine, and Obsidian `.canvas` files open as sheets. New sheet is on the start page (S) and on a new tab's empty page, and the start page's Learn has a Sheet tour. See [Sheets](docs/sheets.md)
+- Markdown in colour in the source editor: the marks go faint, headings take the heading colour, the marks that start a block the accent, links, code and maths their own colours, and fenced code and the properties their language's colours. Settings, Editor turns it off. Requested by @derek-price (#268)
+- A numbered list button on the edit rail, under the bullets: the numbers count on across a selection or several carets, at each level of a nested list, and a second press takes them off. Requested by @nokia5118 (#304)
+- **Exit editing** in the application menu while editing, through the same exit as Esc, in all eight languages. Contributed by @SHM-white (#300)
+- Touch: a finger held in the split preview selects the rendered text and opens Copy and Select all where it lifts, and Help scrolls and flings under a finger, a tap beside it closing it. Contributed by @SHM-white (#301, #302)
+
+### Changed
+- The start page's Learn column starts level with the top of the page
+
+### Fixed
+- The edit rail's bullet, task and quote buttons act on every line a selection takes in, adding the mark where it is missing or taking it off them all, in one Ctrl+Z; they marked only the line holding the caret. A list mark now gives way to another: the bullet button on a task left `[ ] task`, and the task button on a bullet made `- [ ] - item`. Reported by @nokia5118 (#306)
+- Lines pasted on a list item become items of that list as Enter makes them, numbers counting on and task boxes empty, and lines pasted in a quote are quoted; only the first line took the mark. Ctrl+Shift+V still pastes the text as it is. Reported by @nokia5118 (#305)
+- Touch: a finger held in the source editor selects the word and grows the selection by whole words, keeping the editor's menu on the selection. Touches on the editor's menu over the preview, the stacked Replace buttons and a panel's resize edge reach them instead of panning. A finger that catches a flicked page only stops it, and a pan, a second finger, losing focus or a change of tab, file or mode starts touch over. Contributed by @SHM-white (#295, #296, #297, #298)
+- A link to a heading in the split preview moves the source pane too, so the next frame no longer pulls the preview back. Contributed by @SHM-white (#299)
+- A table's Fit and Copy TSV buttons take a press before the cell under them, and draw above a cell being edited. Contributed by @SHM-white (#303)
+- Ctrl+K makes a link in Source, as the edit rail's tooltip says
+
 ## [v3.9.6] - 2026-10-31
 
 ### Security

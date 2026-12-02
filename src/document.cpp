@@ -1,4 +1,7 @@
 #include "document.h"
+#include "scholar.h"
+
+#include <windows.h>
 
 #include <chrono>
 #include <memory>
@@ -27,6 +30,22 @@ bool hasExtension(std::basic_string_view<Character> path,
         if (lowerAscii(extension[i]) != lowerAscii(expected[i])) return false;
     }
     return true;
+}
+
+// Sheets: Tinta's .smd and Obsidian's .canvas (sheet.h)
+template <typename Character>
+bool isSheetPath(std::basic_string_view<Character> path) {
+    const Character smd[] = {
+        static_cast<Character>('.'), static_cast<Character>('s'),
+        static_cast<Character>('m'), static_cast<Character>('d'),
+    };
+    const Character canvas[] = {
+        static_cast<Character>('.'), static_cast<Character>('c'), static_cast<Character>('a'),
+        static_cast<Character>('n'), static_cast<Character>('v'), static_cast<Character>('a'),
+        static_cast<Character>('s'),
+    };
+    return hasExtension(path, std::basic_string_view<Character>(smd, 4)) ||
+           hasExtension(path, std::basic_string_view<Character>(canvas, 7));
 }
 
 template <typename Character>
@@ -83,7 +102,7 @@ bool isPlainTextPath(std::basic_string_view<Character> path) {
     std::string ext = extensionLower(path);
     return ext == ".txt" || ext == ".json" || ext == ".yaml" ||
            ext == ".yml" || ext == ".toml" || ext == ".ini" ||
-           ext == ".csv" || ext == ".log";
+           ext == ".csv" || ext == ".log" || ext == ".css";
 }
 
 // Fence language tag for a plain-text document's code block
@@ -96,6 +115,7 @@ const char* plainTextLanguage(std::basic_string_view<Character> path) {
     if (ext == ".ini") return "ini";
     if (ext == ".csv") return "csv";
     if (ext == ".log") return "log";
+    if (ext == ".css") return "css";  // a CSS theme's sheet (docs/specs/theming.md)
     return "";
 }
 
@@ -119,7 +139,8 @@ bool isSupportedPath(std::basic_string_view<Character> path) {
     };
     return hasExtension(path, std::basic_string_view<Character>(md, 3)) ||
         hasExtension(path, std::basic_string_view<Character>(markdown, 9)) ||
-        isMermaidPath(path) || isPlantUmlPath(path) || isPlainTextPath(path);
+        isMermaidPath(path) || isPlantUmlPath(path) || isPlainTextPath(path) ||
+        isSheetPath(path);
 }
 
 // A plain-text file becomes one highlighted code block: peek, tabs, and
@@ -221,8 +242,7 @@ bool isSupportedDropPath(std::wstring_view path) {
 // behind. Its three bytes become line breaks, so the first line still
 // starts a line of its own; spaces would indent it and change what a fence
 // or a list item holds.
-static bool blankPreamble(const std::string& content, std::string& out) {
-    auto doc = fm::parse(content);
+static bool blankPreamble(const std::string& content, const fm::Document& doc, std::string& out) {
     const bool bom = startsWithUtf8Bom(content);
     if (!doc.present && !bom) return false;
     out = content;
@@ -234,14 +254,42 @@ static bool blankPreamble(const std::string& content, std::string& out) {
     return true;
 }
 
-static void insertProperties(qmd::ParseResult& result, const std::string& content) {
+static void insertProperties(qmd::ParseResult& result, const std::string& content, fm::Document& doc) {
     if (!result.success || !result.root) return;
-    auto doc = fm::parse(content);
     if (!doc.present) return;
     auto props = std::make_shared<qmd::Element>(qmd::ElementType::Properties);
     props->parent = result.root.get();
     props->properties = std::move(doc.properties);
+    // The YAML between the fences as written, for what the properties
+    // leave opaque: a paper's block scalars and author lists (paper.h)
+    const size_t opener = content.find('\n', doc.begin);
+    if (opener != std::string::npos && doc.closing > opener)
+        props->text = content.substr(opener + 1, doc.closing - opener - 1);
     result.root->children.insert(result.root->children.begin(), std::move(props));
+}
+
+// Markdown with Scholar (docs/specs/scholar.md): the front matter's
+// bibliography is read before the parse, so a bare @key knows whether it
+// cites; afterwards figures, tables and equations are numbered and the
+// citations and references formatted, and what went wrong rides along
+static qmd::ParseResult parseMarkdown(qmd::MarkdownParser& parser, const std::string& content,
+                                      const std::wstring& path) {
+    const size_t slash = path.find_last_of(L"\\/");
+    const std::wstring folder = slash == std::wstring::npos ? std::wstring() : path.substr(0, slash);
+    fm::Document fmDoc = fm::parse(content);
+    const scholar::Session session = scholar::begin(fmDoc.properties, folder, content);
+    parser.setCitationFinder(scholar::finder(session));
+    std::string cleaned;
+    qmd::ParseResult result;
+    if (blankPreamble(content, fmDoc, cleaned)) {
+        result = parser.parse(cleaned);
+        insertProperties(result, content, fmDoc);
+    } else {
+        result = parser.parse(content);
+    }
+    parser.setCitationFinder({});
+    if (result.success && result.root) result.problems = scholar::finish(result.root, session);
+    return result;
 }
 
 qmd::ParseResult parseDocument(qmd::MarkdownParser& parser,
@@ -252,13 +300,9 @@ qmd::ParseResult parseDocument(qmd::MarkdownParser& parser,
     if (isPlainTextDocumentPath(path)) {
         return createPlainTextDocument(content, plainTextLanguage(path));
     }
-    std::string cleaned;
-    if (blankPreamble(content, cleaned)) {
-        auto result = parser.parse(cleaned);
-        insertProperties(result, content);
-        return result;
-    }
-    return parser.parse(content);
+    std::wstring wide(path.size(), L'\0');
+    wide.resize((size_t)MultiByteToWideChar(CP_UTF8, 0, path.data(), (int)path.size(), wide.data(), (int)wide.size()));
+    return parseMarkdown(parser, content, wide);
 }
 
 qmd::ParseResult parseDocument(qmd::MarkdownParser& parser,
@@ -269,11 +313,5 @@ qmd::ParseResult parseDocument(qmd::MarkdownParser& parser,
     if (isPlainTextDocumentPath(path)) {
         return createPlainTextDocument(content, plainTextLanguage(path));
     }
-    std::string cleaned;
-    if (blankPreamble(content, cleaned)) {
-        auto result = parser.parse(cleaned);
-        insertProperties(result, content);
-        return result;
-    }
-    return parser.parse(content);
+    return parseMarkdown(parser, content, std::wstring(path));
 }

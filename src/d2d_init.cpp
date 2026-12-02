@@ -1,16 +1,21 @@
 #include "d2d_init.h"
+#include "font_faces.h"
+#include "page_style.h"
 #include "tabs.h"
 #include "math_render.h"
 #include "utils.h"
 #include "i18n.h"
+#include "ui_paint.h"
 
 #include <objbase.h>
 #include <dwmapi.h>
 
 #include <algorithm>
 #include <cstring>
+#include <cwctype>
 #include <initializer_list>
 #include <string>
+#include <vector>
 
 // Older SDK headers may lack these
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -35,8 +40,10 @@ void applyWindowChrome(App& app) {
                    (BYTE)(c.b * 255.0f + 0.5f));
     };
 
-    // Windows 10 fallback: at least pick the right caption variant
-    BOOL dark = app.theme.isDark ? TRUE : FALSE;
+    // Windows 10 fallback: at least pick the right caption variant, for
+    // the strip's own colour when a CSS theme gives one (--ui-background)
+    const bool stripDark = app.theme.uiBackground ? themeColorIsDark(*app.theme.uiBackground) : app.theme.isDark;
+    BOOL dark = stripDark ? TRUE : FALSE;
     DwmSetWindowAttribute(app.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE,
                           &dark, sizeof(dark));
 
@@ -46,18 +53,20 @@ void applyWindowChrome(App& app) {
     COLORREF caption = toColorref(tabStripBackground(app));
     DwmSetWindowAttribute(app.hwnd, DWMWA_CAPTION_COLOR,
                           &caption, sizeof(caption));
+    // The window's border is the row's edge colour: a hairline of the
+    // theme's own, where the row's own colour left the window without an
+    // edge (a dark window on a dark desktop had none)
+    COLORREF border = toColorref(tabStripEdge(app));
+    app.windowBorder = border;
     DwmSetWindowAttribute(app.hwnd, DWMWA_BORDER_COLOR,
-                          &caption, sizeof(caption));
-    COLORREF text = toColorref(app.theme.text);
+                          &border, sizeof(border));
+    COLORREF text = toColorref(themeUiText(app.theme));
     DwmSetWindowAttribute(app.hwnd, DWMWA_TEXT_COLOR,
                           &text, sizeof(text));
 }
 
 bool initD2D(App& app) {
     auto t0 = Clock::now();
-
-    // Initialize COM (required for WIC image loading)
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     HRESULT hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &app.d2dFactory);
     if (FAILED(hr)) return false;
@@ -74,12 +83,92 @@ bool initD2D(App& app) {
 
     app.metrics.dwriteInitUs = usElapsed(t0);
 
-    // Initialize WIC for image loading
-    hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-        IID_PPV_ARGS(&app.wicFactory));
-    // WIC failure is non-fatal (images just won't render)
-
+    // COM and WIC initialize lazily in ensureWic() on the first real image,
+    // export, or print operation so text-only cold starts skip ole32/WIC.
     return true;
+}
+
+bool ensureCom(App& app) {
+    if (app.comInitialized) return true;
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE) {
+        app.comInitialized = true;
+        return true;
+    }
+    return false;
+}
+
+bool ensureWic(App& app) {
+    if (app.wicFactory) return true;
+    if (!ensureCom(app)) return false;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(&app.wicFactory));
+    return SUCCEEDED(hr) && app.wicFactory != nullptr;
+}
+
+ID2D1Bitmap* createAppIconBitmap(ID2D1RenderTarget* rt, int size) {
+    if (!rt || size <= 0) return nullptr;
+    HICON icon = (HICON)LoadImageW(GetModuleHandleW(nullptr), L"IDI_ICON1",
+                                   IMAGE_ICON, size, size, 0);
+    if (!icon) return nullptr;
+
+    ID2D1Bitmap* bitmap = nullptr;
+    ICONINFO ii{};
+    if (GetIconInfo(icon, &ii)) {
+        BITMAP bm{};
+        if (ii.hbmColor && GetObjectW(ii.hbmColor, sizeof(bm), &bm) &&
+            bm.bmWidth > 0 && bm.bmHeight > 0) {
+            const int w = bm.bmWidth;
+            const int h = bm.bmHeight;
+            std::vector<BYTE> pixels((size_t)w * (size_t)h * 4);
+            BITMAPINFO bmi{};
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h;  // top-down
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            HDC hdc = GetDC(nullptr);
+            if (hdc && GetDIBits(hdc, ii.hbmColor, 0, (UINT)h, pixels.data(),
+                                 &bmi, DIB_RGB_COLORS)) {
+                bool hasAlpha = false;
+                for (size_t i = 3; i < pixels.size(); i += 4) {
+                    if (pixels[i] != 0) { hasAlpha = true; break; }
+                }
+                if (hasAlpha) {
+                    // Premultiply straight BGRA into PBGRA for Direct2D
+                    for (size_t i = 0; i + 3 < pixels.size(); i += 4) {
+                        const UINT a = pixels[i + 3];
+                        pixels[i + 0] = (BYTE)((pixels[i + 0] * a + 127) / 255);
+                        pixels[i + 1] = (BYTE)((pixels[i + 1] * a + 127) / 255);
+                        pixels[i + 2] = (BYTE)((pixels[i + 2] * a + 127) / 255);
+                    }
+                } else if (ii.hbmMask) {
+                    std::vector<BYTE> mask((size_t)w * (size_t)h * 4);
+                    if (GetDIBits(hdc, ii.hbmMask, 0, (UINT)h, mask.data(),
+                                  &bmi, DIB_RGB_COLORS)) {
+                        for (size_t i = 0; i + 3 < pixels.size(); i += 4) {
+                            if (mask[i] != 0) {
+                                pixels[i + 0] = pixels[i + 1] = pixels[i + 2] = pixels[i + 3] = 0;
+                            } else {
+                                pixels[i + 3] = 255;
+                            }
+                        }
+                    }
+                }
+                const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                                      D2D1_ALPHA_MODE_PREMULTIPLIED));
+                rt->CreateBitmap(D2D1::SizeU((UINT32)w, (UINT32)h),
+                                 pixels.data(), (UINT32)(w * 4), props, &bitmap);
+            }
+            if (hdc) ReleaseDC(nullptr, hdc);
+        }
+        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+    }
+    DestroyIcon(icon);
+    return bitmap;
 }
 
 void applyTheme(App& app, int themeIndex) {
@@ -100,7 +189,8 @@ void applyTheme(App& app, int themeIndex) {
     bool sameFonts = app.textFormat &&
         app.formatsFontFamily == face(newTheme.fontFamily) &&
         app.formatsCodeFontFamily == face(newTheme.codeFontFamily) &&
-        app.formatsHeadingFontFamily == face(themeHeadingFont(newTheme));
+        app.formatsHeadingFontFamily == face(themeHeadingFont(newTheme)) &&
+        app.formatsTypeKey == themeTypeKey(newTheme);
 
     app.currentThemeIndex = themeIndex;
     app.theme = newTheme;
@@ -165,21 +255,26 @@ int interfaceCjkOrder(const App& app) {
     return -1;
 }
 
-// Kana, hangul and ideographs go to CJK families in the given order. Only
-// the document chain adds the emoji fonts; interface text leaves every
-// other character to the system fallback, as it did before.
+// Kana, hangul and ideographs go to CJK families in the given order, a
+// preferred one first (settings.ini's cjkFont=, #314). Only the document
+// chain adds the emoji fonts; interface text leaves every other character
+// to the system fallback, as it did before.
 IDWriteFontFallback* createFontFallback(IDWriteFactory* factory, CjkOrder order,
-                                        bool emoji) {
+                                        bool emoji, const std::wstring& preferred = L"") {
     IDWriteFontFallback* fallback = nullptr;
     IDWriteFactory2* factory2 = nullptr;
     if (SUCCEEDED(factory->QueryInterface(__uuidof(IDWriteFactory2),
             reinterpret_cast<void**>(&factory2)))) {
         IDWriteFontFallbackBuilder* builder = nullptr;
         if (SUCCEEDED(factory2->CreateFontFallbackBuilder(&builder))) {
-            // --- Japanese kana: Japanese fonts first ---
-            const wchar_t* jpFamilies[] = {
-                L"Yu Gothic UI", L"Meiryo", L"Microsoft YaHei UI"
+            auto preferredFirst = [&](std::initializer_list<const wchar_t*> own) {
+                std::vector<const wchar_t*> families;
+                if (!preferred.empty()) families.push_back(preferred.c_str());
+                families.insert(families.end(), own);
+                return families;
             };
+            // --- Japanese kana: Japanese fonts first ---
+            auto jpFamilies = preferredFirst({L"Yu Gothic UI", L"Meiryo", L"Microsoft YaHei UI"});
             DWRITE_UNICODE_RANGE jpRanges[] = {
                 { 0x3040, 0x309F },    // Hiragana
                 { 0x30A0, 0x30FF },    // Katakana
@@ -189,12 +284,10 @@ IDWriteFontFallback* createFontFallback(IDWriteFactory* factory, CjkOrder order,
                 { 0x3300, 0x3357 },    // Squared katakana words (㌔ ㌘)
                 { 0xFF65, 0xFF9F },    // Halfwidth katakana
             };
-            builder->AddMapping(jpRanges, 7, jpFamilies, 3);
+            builder->AddMapping(jpRanges, 7, jpFamilies.data(), (UINT32)jpFamilies.size());
 
             // --- Korean: Korean font first ---
-            const wchar_t* krFamilies[] = {
-                L"Malgun Gothic", L"Microsoft YaHei UI", L"Yu Gothic UI"
-            };
+            auto krFamilies = preferredFirst({L"Malgun Gothic", L"Microsoft YaHei UI", L"Yu Gothic UI"});
             DWRITE_UNICODE_RANGE krRanges[] = {
                 { 0x1100, 0x11FF },    // Hangul Jamo
                 { 0x3130, 0x318F },    // Hangul compatibility Jamo
@@ -202,7 +295,7 @@ IDWriteFontFallback* createFontFallback(IDWriteFactory* factory, CjkOrder order,
                 { 0x3260, 0x327F },    // Circled Hangul (㉠ ㉻)
                 { 0xAC00, 0xD7AF },    // Hangul syllables
             };
-            builder->AddMapping(krRanges, 5, krFamilies, 3);
+            builder->AddMapping(krRanges, 5, krFamilies.data(), (UINT32)krFamilies.size());
 
             // --- CJK ideographs: in the requested order ---
             DWRITE_UNICODE_RANGE cjkRanges[] = {
@@ -222,7 +315,9 @@ IDWriteFontFallback* createFontFallback(IDWriteFactory* factory, CjkOrder order,
                 { 0xFFA0, 0xFFEF },    // Halfwidth/fullwidth forms (Hangul + rest)
                 { 0x20000, 0x2FA1F },  // CJK extensions B-F
             };
-            builder->AddMapping(cjkRanges, 15, kCjkFamilies[order], 4);
+            const wchar_t* const* own = kCjkFamilies[order];
+            auto cjkFamilies = preferredFirst({own[0], own[1], own[2], own[3]});
+            builder->AddMapping(cjkRanges, 15, cjkFamilies.data(), (UINT32)cjkFamilies.size());
 
             // Signs Segoe UI Emoji maps to the wrong glyph go to faces that
             // draw them first: it gave the square root the glyph of A with a
@@ -301,12 +396,56 @@ void useUiFontFallback(const App& app, IDWriteTextLayout* layout) {
     }
 }
 
-std::wstring documentCjkFamily(App& app, const wchar_t* family) {
-    IDWriteFontCollection* fonts = nullptr;
-    if (!app.dwriteFactory || FAILED(app.dwriteFactory->GetSystemFontCollection(&fonts)) ||
-        !fonts) {
-        return L"";
+void useDocumentFontFallback(const App& app, IDWriteTextFormat* format) {
+    if (!format || !app.fontFallback) return;
+    IDWriteTextFormat1* format1 = nullptr;
+    if (SUCCEEDED(format->QueryInterface(__uuidof(IDWriteTextFormat1),
+            reinterpret_cast<void**>(&format1)))) {
+        format1->SetFontFallback(app.fontFallback);
+        format1->Release();
     }
+}
+
+IDWriteFontCollection* ensureSystemFontCollection(App& app) {
+    if (app.systemFontCollection) return app.systemFontCollection;
+    if (!app.dwriteFactory) return nullptr;
+    app.dwriteFactory->GetSystemFontCollection(&app.systemFontCollection);
+    return app.systemFontCollection;
+}
+
+// settings.ini's uiFont= (#343): the interface's text in an installed face
+// of the user's, where it is Segoe UI. Called once at start, after the
+// factory is there and before the first interface format: every format
+// made after it takes the face. A name that is no installed family leaves
+// Segoe UI. With no name nothing is looked up, and start costs what it did
+void applyUiFont(App& app) {
+    const wchar_t* face = L"";
+    if (!app.uiFont.empty()) {
+        UINT32 index = 0;
+        BOOL exists = FALSE;
+        IDWriteFontCollection* fonts = ensureSystemFontCollection(app);
+        if (fonts && SUCCEEDED(fonts->FindFamilyName(app.uiFont.c_str(), &index, &exists)) && exists) {
+            face = app.uiFont.c_str();
+        }
+    }
+    paint::setUiFace(face);
+}
+
+static bool isInboxWindowsFont(const wchar_t* name) {
+    if (!name || !name[0]) return false;
+    static const wchar_t* const kInbox[] = {
+        L"Segoe UI", L"Consolas", L"Georgia", L"Cambria", L"Calibri",
+        L"Arial", L"Courier New", L"Times New Roman", L"Verdana", L"Tahoma",
+    };
+    for (const wchar_t* f : kInbox) {
+        if (_wcsicmp(name, f) == 0) return true;
+    }
+    return false;
+}
+
+std::wstring documentCjkFamily(App& app, const wchar_t* family) {
+    IDWriteFontCollection* fonts = ensureSystemFontCollection(app);
+    if (!fonts) return L"";
     // A face draws ideographs itself when it has a common one such as 中
     auto drawsHan = [&](const wchar_t* name) {
         UINT32 index = 0;
@@ -329,6 +468,8 @@ std::wstring documentCjkFamily(App& app, const wchar_t* family) {
     std::wstring face;
     if (drawsHan(family)) {
         face = family;
+    } else if (drawsHan(app.cjkFont.c_str())) {
+        face = app.cjkFont;  // settings.ini's cjkFont=, first as on screen (#314)
     } else {
         for (const wchar_t* candidate : kCjkFamilies[windowsCjkOrder()]) {
             if (drawsHan(candidate)) {
@@ -337,21 +478,25 @@ std::wstring documentCjkFamily(App& app, const wchar_t* family) {
             }
         }
     }
-    fonts->Release();
     return face;
 }
 
 const wchar_t* installedFace(App& app, const wchar_t* face, bool mono) {
-    IDWriteFontCollection* fonts = nullptr;
-    if (!app.dwriteFactory || FAILED(app.dwriteFactory->GetSystemFontCollection(&fonts)) ||
-        !fonts) {
-        return face;
+    // Fast path: guaranteed Windows inbox families need no DirectWrite font
+    // collection lookup unless a CSS theme overrode them via @font-face.
+    // A theme with no face named (an empty font= in themes.ini) has none
+    // installed and gets the stand-in below, as any missing face does
+    if (face && face[0]) {
+        if (!fontfaces::hasAny() && isInboxWindowsFont(face)) return face;
+        if (fontfaces::has(face)) return face;
     }
+    IDWriteFontCollection* fonts = ensureSystemFontCollection(app);
+    if (!fonts) return face;
     auto installed = [fonts](const wchar_t* name) {
         UINT32 index = 0;
         BOOL exists = FALSE;
-        return name && name[0] && SUCCEEDED(fonts->FindFamilyName(name, &index, &exists)) &&
-               exists;
+        return name && name[0] &&
+               (fontfaces::has(name) || (SUCCEEDED(fonts->FindFamilyName(name, &index, &exists)) && exists));
     };
     // Nearest first; Consolas and Segoe UI come with every Windows
     auto firstInstalled = [&](std::initializer_list<const wchar_t*> names) -> const wchar_t* {
@@ -367,7 +512,6 @@ const wchar_t* installedFace(App& app, const wchar_t* face, bool mono) {
             : firstInstalled({L"Segoe UI", L"Arial"});
         if (standIn) found = standIn;
     }
-    fonts->Release();
     return found;
 }
 
@@ -387,6 +531,8 @@ void updateTextFormats(App& app) {
     mathClearCache();
     // Baselines measured per format: a new format may reuse a freed address
     app.formatBaselines.clear();
+    // and so may the faces a CSS theme's elements were given (page_style.h)
+    page::releaseFormats(app);
     // Release existing formats
     if (app.textFormat) { app.textFormat->Release(); app.textFormat = nullptr; }
     if (app.headingFormat) { app.headingFormat->Release(); app.headingFormat = nullptr; }
@@ -417,52 +563,53 @@ void updateTextFormats(App& app) {
 
     // Create text formats with current zoom and theme fonts
     float scale = app.contentScale * app.zoomFactor;
-    float fontSize = 16.0f * scale;
-    float codeSize = 14.0f * scale;
+    // A CSS theme may size the type (docs/specs/theming.md)
+    float fontSize = (app.theme.bodySize > 0 ? app.theme.bodySize : 16.0f) * scale;
+    float codeSize = (app.theme.codeSize > 0 ? app.theme.codeSize : 14.0f) * scale;
 
     const wchar_t* fontFamily = app.theme.fontFamily;
     const wchar_t* codeFont = app.theme.codeFontFamily;
 
-    app.dwriteFactory->CreateTextFormat(fontFamily, nullptr,
+    app.dwriteFactory->CreateTextFormat(fontfaces::name(fontFamily), fontfaces::collection(fontFamily),
         DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
         fontSize, L"en-us", &app.textFormat);
 
-    app.dwriteFactory->CreateTextFormat(themeHeadingFont(app.theme), nullptr,
+    app.dwriteFactory->CreateTextFormat(fontfaces::name(themeHeadingFont(app.theme)), fontfaces::collection(themeHeadingFont(app.theme)),
         DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
         28.0f * scale, L"en-us", &app.headingFormat);
 
-    app.dwriteFactory->CreateTextFormat(codeFont, nullptr,
+    app.dwriteFactory->CreateTextFormat(fontfaces::name(codeFont), fontfaces::collection(codeFont),
         DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
         codeSize, L"en-us", &app.codeFormat);
 
-    app.dwriteFactory->CreateTextFormat(fontFamily, nullptr,
+    app.dwriteFactory->CreateTextFormat(fontfaces::name(fontFamily), fontfaces::collection(fontFamily),
         DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
         fontSize, L"en-us", &app.boldFormat);
 
-    app.dwriteFactory->CreateTextFormat(fontFamily, nullptr,
+    app.dwriteFactory->CreateTextFormat(fontfaces::name(fontFamily), fontfaces::collection(fontFamily),
         DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STRETCH_NORMAL,
         fontSize, L"en-us", &app.italicFormat);
 
     // Inline spans nest, so every weight/style combination needs a format:
     // ***both***, **`code`**, *`code`*
-    app.dwriteFactory->CreateTextFormat(fontFamily, nullptr,
+    app.dwriteFactory->CreateTextFormat(fontfaces::name(fontFamily), fontfaces::collection(fontFamily),
         DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STRETCH_NORMAL,
         fontSize, L"en-us", &app.boldItalicFormat);
 
-    app.dwriteFactory->CreateTextFormat(codeFont, nullptr,
+    app.dwriteFactory->CreateTextFormat(fontfaces::name(codeFont), fontfaces::collection(codeFont),
         DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
         codeSize, L"en-us", &app.codeBoldFormat);
 
-    app.dwriteFactory->CreateTextFormat(codeFont, nullptr,
+    app.dwriteFactory->CreateTextFormat(fontfaces::name(codeFont), fontfaces::collection(codeFont),
         DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STRETCH_NORMAL,
         codeSize, L"en-us", &app.codeItalicFormat);
 
-    app.dwriteFactory->CreateTextFormat(codeFont, nullptr,
+    app.dwriteFactory->CreateTextFormat(fontfaces::name(codeFont), fontfaces::collection(codeFont),
         DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STRETCH_NORMAL,
         codeSize, L"en-us", &app.codeBoldItalicFormat);
 
     // Small format for ^superscript^ / ~subscript~ spans
-    app.dwriteFactory->CreateTextFormat(fontFamily, nullptr,
+    app.dwriteFactory->CreateTextFormat(fontfaces::name(fontFamily), fontfaces::collection(fontFamily),
         DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
         fontSize * 0.68f, L"en-us", &app.supSubFormat);
 
@@ -473,37 +620,45 @@ void updateTextFormats(App& app) {
     const wchar_t* headingFont = themeHeadingFont(app.theme);
     float headingSizes[] = {32, 26, 22, 18, 16, 14};
     for (int i = 0; i < 6; i++) {
-        app.dwriteFactory->CreateTextFormat(headingFont, nullptr,
-            DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-            headingSizes[i] * scale, L"en-us", &app.headingFormats[i]);
-        app.dwriteFactory->CreateTextFormat(headingFont, nullptr,
+        if (app.theme.headingSize[i] > 0) headingSizes[i] = app.theme.headingSize[i];
+        const DWRITE_FONT_WEIGHT weight = app.theme.headingWeight[i] > 0
+            ? (DWRITE_FONT_WEIGHT)app.theme.headingWeight[i] : DWRITE_FONT_WEIGHT_BOLD;
+        app.dwriteFactory->CreateTextFormat(fontfaces::name(headingFont), fontfaces::collection(headingFont),
+            weight, app.theme.headingItalic[i] ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, headingSizes[i] * scale, L"en-us", &app.headingFormats[i]);
+        app.dwriteFactory->CreateTextFormat(fontfaces::name(headingFont), fontfaces::collection(headingFont),
             DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STRETCH_NORMAL,
             headingSizes[i] * scale, L"en-us", &app.headingItalicFormats[i]);
-        app.dwriteFactory->CreateTextFormat(headingFont, nullptr,
+        app.dwriteFactory->CreateTextFormat(fontfaces::name(headingFont), fontfaces::collection(headingFont),
             DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
             headingSizes[i] * scale * 0.68f, L"en-us", &app.headingScriptFormats[i]);
     }
 
-    // Set consistent baseline alignment for all formats
-    if (app.textFormat) app.textFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-    if (app.headingFormat) app.headingFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-    if (app.codeFormat) app.codeFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-    if (app.boldFormat) app.boldFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-    if (app.italicFormat) app.italicFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-    if (app.boldItalicFormat) app.boldItalicFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-    if (app.codeBoldFormat) app.codeBoldFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-    if (app.codeItalicFormat) app.codeItalicFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-    if (app.codeBoldItalicFormat) app.codeBoldItalicFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-    if (app.supSubFormat) app.supSubFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-    for (auto* fmt : app.headingFormats) {
-        if (fmt) fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    // Build font fallback chain for emoji and CJK support, and attach it once
+    // onto each document format so individual IDWriteTextLayouts inherit it
+    // without a per-layout QueryInterface(IDWriteTextLayout2) + SetFontFallback.
+    if (!app.fontFallback) {
+        app.fontFallback = createFontFallback(app.dwriteFactory, windowsCjkOrder(), true, app.cjkFont);
     }
-    for (auto* fmt : app.headingItalicFormats) {
-        if (fmt) fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-    }
-    for (auto* fmt : app.headingScriptFormats) {
-        if (fmt) fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-    }
+
+    auto finishDocFormat = [&](IDWriteTextFormat* fmt) {
+        if (!fmt) return;
+        fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        useDocumentFontFallback(app, fmt);
+    };
+    finishDocFormat(app.textFormat);
+    finishDocFormat(app.headingFormat);
+    finishDocFormat(app.codeFormat);
+    finishDocFormat(app.boldFormat);
+    finishDocFormat(app.italicFormat);
+    finishDocFormat(app.boldItalicFormat);
+    finishDocFormat(app.codeBoldFormat);
+    finishDocFormat(app.codeItalicFormat);
+    finishDocFormat(app.codeBoldItalicFormat);
+    finishDocFormat(app.supSubFormat);
+    for (auto* fmt : app.headingFormats) finishDocFormat(fmt);
+    for (auto* fmt : app.headingItalicFormats) finishDocFormat(fmt);
+    for (auto* fmt : app.headingScriptFormats) finishDocFormat(fmt);
 
     // Cache space widths
     if (app.textFormat) app.spaceWidthText = measureText(app, L" ", app.textFormat);
@@ -511,89 +666,73 @@ void updateTextFormats(App& app) {
     if (app.italicFormat) app.spaceWidthItalic = measureText(app, L" ", app.italicFormat);
     if (app.codeFormat) app.spaceWidthCode = measureText(app, L" ", app.codeFormat);
 
-    // Build font fallback chain for emoji and CJK support
-    if (!app.fontFallback) {
-        app.fontFallback = createFontFallback(app.dwriteFactory, windowsCjkOrder(), true);
-    }
-
     // What applyTheme compares a new theme with
     app.formatsFontFamily = fontFamily ? fontFamily : L"";
     app.formatsCodeFontFamily = codeFont ? codeFont : L"";
     app.formatsHeadingFontFamily = headingFont ? headingFont : L"";
+    app.formatsTypeKey = themeTypeKey(app.theme);
 
     updateOverlayFormats(app);
     app.appliedZoomFactor = app.zoomFactor;
     app.layoutDirty = true;
 }
 
-void updateOverlayFormats(App& app) {
-    app.releaseOverlayFormats();
-    updateUiFontFallback(app);
-
+static void createSecondaryOverlayFormats(App& app) {
+    if (!app.dwriteFactory) return;
     float scale = app.contentScale;
 
     // Search overlay format
-    app.dwriteFactory->CreateTextFormat(app.theme.fontFamily, nullptr,
-        DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-        16.0f * scale, L"en-us", &app.searchTextFormat);
-
-    // Signal chips: subtitles, badges, and the tiny state labels
-    app.dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr,
-        DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-        10.0f * scale, L"en-us", &app.signalSmallFormat);
-    if (app.signalSmallFormat) {
-        app.signalSmallFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    if (!app.searchTextFormat) {
+        app.dwriteFactory->CreateTextFormat(fontfaces::name(app.theme.fontFamily), fontfaces::collection(app.theme.fontFamily),
+            DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            16.0f * scale, L"en-us", &app.searchTextFormat);
+        useUiFontFallback(app, app.searchTextFormat);
     }
 
-    // Theme chooser formats
-    app.dwriteFactory->CreateTextFormat(L"Segoe UI Light", nullptr,
-        DWRITE_FONT_WEIGHT_LIGHT, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-        28.0f * scale, L"en-us", &app.themeTitleFormat);
+    // Signal chips: subtitles, badges and the small state labels, in the
+    // scale's smallest role (Micro, ui_scale.h); it was 10
+    if (!app.signalSmallFormat) {
+        app.dwriteFactory->CreateTextFormat(paint::uiFace(), nullptr,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            11.0f * scale, L"en-us", &app.signalSmallFormat);
+        if (app.signalSmallFormat) {
+            app.signalSmallFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            useUiFontFallback(app, app.signalSmallFormat);
+        }
+    }
 
-    app.dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr,
-        DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-        11.0f * scale, L"en-us", &app.themeHeaderFormat);
+    // A dialog's title, in the scale's Title role (ui_scale.h): 20 semibold,
+    // where it was 28 light
+    if (!app.themeTitleFormat) {
+        app.dwriteFactory->CreateTextFormat(paint::uiFace(), nullptr,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            20.0f * scale, L"en-us", &app.themeTitleFormat);
+        useUiFontFallback(app, app.themeTitleFormat);
+    }
+
+    if (!app.themeHeaderFormat) {
+        app.dwriteFactory->CreateTextFormat(paint::uiFace(), nullptr,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            11.0f * scale, L"en-us", &app.themeHeaderFormat);
+        useUiFontFallback(app, app.themeHeaderFormat);
+    }
 
     // Theme preview formats (3 per theme, several distinct font families) are
     // created lazily by ensureThemePreviewFormats when the chooser first opens
     // — they were ~30 CreateTextFormat calls on the startup critical path.
-    // releaseOverlayFormats() above already cleared them; they rebuild at the
-    // current scale on next use.
 
     // Stats overlay format: fixed UI size so zooming the document cannot
     // overflow the fixed stats box
-    app.dwriteFactory->CreateTextFormat(app.theme.codeFontFamily, nullptr,
-        DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-        13.0f * scale, L"en-us", &app.statsFormat);
-
-    // Folder browser format
-    app.dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr,
-        DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-        13.0f * scale, L"en-us", &app.folderBrowserFormat);
-    if (app.folderBrowserFormat) {
-        // Entries render on fixed-height rows: wrapping would overlap the next
-        // row, so keep everything single-line and trim with an ellipsis
-        app.folderBrowserFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        DWRITE_TRIMMING trimming = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
-        IDWriteInlineObject* ellipsis = nullptr;
-        app.dwriteFactory->CreateEllipsisTrimmingSign(app.folderBrowserFormat, &ellipsis);
-        if (ellipsis) {
-            app.folderBrowserFormat->SetTrimming(&trimming, ellipsis);
-            ellipsis->Release();
-        }
+    if (!app.statsFormat) {
+        app.dwriteFactory->CreateTextFormat(fontfaces::name(app.theme.codeFontFamily), fontfaces::collection(app.theme.codeFontFamily),
+            DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            13.0f * scale, L"en-us", &app.statsFormat);
+        useUiFontFallback(app, app.statsFormat);
     }
 
     // TOC formats
-    app.dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr,
-        DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-        13.0f * scale, L"en-us", &app.tocFormatBold);
-    app.dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr,
-        DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-        12.0f * scale, L"en-us", &app.tocFormat);
     auto configureTocFormat = [&](IDWriteTextFormat* format) {
         if (!format) return;
-        // TOC entries occupy fixed-height rows. Wrapping would paint into the
-        // following entry, so trim long headings to one line.
         format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         DWRITE_TRIMMING trimming = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
         IDWriteInlineObject* ellipsis = nullptr;
@@ -602,77 +741,109 @@ void updateOverlayFormats(App& app) {
             format->SetTrimming(&trimming, ellipsis);
             ellipsis->Release();
         }
-    };
-    configureTocFormat(app.tocFormatBold);
-    configureTocFormat(app.tocFormat);
-
-    // Interface text; the editor formats below hold the document's text
-    for (IDWriteTextFormat* format : {app.searchTextFormat, app.signalSmallFormat,
-            app.themeTitleFormat, app.themeHeaderFormat, app.statsFormat,
-            app.folderBrowserFormat, app.tocFormatBold, app.tocFormat}) {
         useUiFontFallback(app, format);
+    };
+    if (!app.tocFormatBold) {
+        app.dwriteFactory->CreateTextFormat(paint::uiFace(), nullptr,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            13.0f * scale, L"en-us", &app.tocFormatBold);
+        configureTocFormat(app.tocFormatBold);
+    }
+    if (!app.tocFormat) {
+        app.dwriteFactory->CreateTextFormat(paint::uiFace(), nullptr,
+            DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            12.0f * scale, L"en-us", &app.tocFormat);
+        configureTocFormat(app.tocFormat);
     }
 
     // Editor text format (monospace, same size as body)
     float editorScale = app.contentScale * app.zoomFactor;
     float editorFontSize = 14.0f * editorScale;
-    app.dwriteFactory->CreateTextFormat(app.theme.codeFontFamily, nullptr,
-        DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-        editorFontSize, L"en-us", &app.editorTextFormat);
-    if (app.editorTextFormat) {
-        app.editorTextFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        // Measure actual monospace character width and the font's natural
-        // line metrics (before uniform spacing overrides them below)
-        float naturalHeight = 0.0f, naturalBaseline = 0.0f;
-        IDWriteTextLayout* measureLayout = nullptr;
-        app.dwriteFactory->CreateTextLayout(L"M", 1, app.editorTextFormat,
-            10000.0f, 100.0f, &measureLayout);
-        if (measureLayout) {
-            DWRITE_TEXT_METRICS metrics{};
-            measureLayout->GetMetrics(&metrics);
-            app.editorCharWidth = metrics.widthIncludingTrailingWhitespace;
-            DWRITE_LINE_METRICS lm{};
-            UINT32 lineCount = 0;
-            if (SUCCEEDED(measureLayout->GetLineMetrics(&lm, 1, &lineCount)) &&
-                lineCount >= 1) {
-                naturalHeight = lm.height;
-                naturalBaseline = lm.baseline;
+    if (!app.editorTextFormat) {
+        app.dwriteFactory->CreateTextFormat(fontfaces::name(app.theme.codeFontFamily), fontfaces::collection(app.theme.codeFontFamily),
+            DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            editorFontSize, L"en-us", &app.editorTextFormat);
+        if (app.editorTextFormat) {
+            app.editorTextFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            float naturalHeight = 0.0f, naturalBaseline = 0.0f;
+            IDWriteTextLayout* measureLayout = nullptr;
+            app.dwriteFactory->CreateTextLayout(L"M", 1, app.editorTextFormat,
+                10000.0f, 100.0f, &measureLayout);
+            if (measureLayout) {
+                DWRITE_TEXT_METRICS metrics{};
+                measureLayout->GetMetrics(&metrics);
+                app.editorCharWidth = metrics.widthIncludingTrailingWhitespace;
+                DWRITE_LINE_METRICS lm{};
+                UINT32 lineCount = 0;
+                if (SUCCEEDED(measureLayout->GetLineMetrics(&lm, 1, &lineCount)) &&
+                    lineCount >= 1) {
+                    naturalHeight = lm.height;
+                    naturalBaseline = lm.baseline;
+                }
+                measureLayout->Release();
             }
-            measureLayout->Release();
+            float editorLineHeight = editorFontSize * 1.5f;
+            float editorBaseline = (naturalHeight > 0.0f && naturalBaseline > 0.0f)
+                ? naturalBaseline + (editorLineHeight - naturalHeight) * 0.5f
+                : editorFontSize * 1.2f;
+            app.editorTextFormat->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,
+                editorLineHeight, editorBaseline);
         }
-        // The editor positions every visual row on a fontSize*1.5 grid, but
-        // by default each layout spaces its wrapped rows at the fonts' own
-        // (tighter) line height - so a long wrapped paragraph drew shorter
-        // than the rows it occupies, leaving a blank band before the next
-        // line that grows with paragraph length, and skewing click/caret/
-        // arrow math inside it (#181). Uniform spacing pins layout rows to
-        // the grid; the baseline centers the natural line box in the cell.
-        float editorLineHeight = editorFontSize * 1.5f;
-        float editorBaseline = (naturalHeight > 0.0f && naturalBaseline > 0.0f)
-            ? naturalBaseline + (editorLineHeight - naturalHeight) * 0.5f
-            : editorFontSize * 1.2f;
-        app.editorTextFormat->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,
-            editorLineHeight, editorBaseline);
+        app.editorRowMetricsWidth = -1.0f;
+        app.clearEditorLineLayoutCache();
     }
-    // With word wrap, the rows each line takes were counted at the old size
-    // or face: a zoom left a line that now wraps onto more rows drawn over
-    // the next one (#266). Count them again, and lay lines out afresh, at
-    // the next paint.
-    app.editorRowMetricsWidth = -1.0f;
-    app.clearEditorLineLayoutCache();
 
     // Slim line-number gutter (design t11): small mono digits,
     // right-aligned against the gutter's inner edge
-    app.dwriteFactory->CreateTextFormat(L"Consolas", nullptr,
-        DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_STRETCH_NORMAL, 9.5f * editorScale, L"en-us",
-        &app.editorGutterFormat);
-    if (app.editorGutterFormat) {
-        app.editorGutterFormat->SetTextAlignment(
-            DWRITE_TEXT_ALIGNMENT_TRAILING);
-        app.editorGutterFormat->SetParagraphAlignment(
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        app.editorGutterFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    if (!app.editorGutterFormat) {
+        app.dwriteFactory->CreateTextFormat(L"Consolas", nullptr,
+            DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, 9.5f * editorScale, L"en-us",
+            &app.editorGutterFormat);
+        if (app.editorGutterFormat) {
+            app.editorGutterFormat->SetTextAlignment(
+                DWRITE_TEXT_ALIGNMENT_TRAILING);
+            app.editorGutterFormat->SetParagraphAlignment(
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            app.editorGutterFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+    }
+}
+
+void ensureSecondaryFormats(App& app) {
+    app.deferSecondaryFormats = false;
+    if (app.editorTextFormat && app.searchTextFormat) return;
+    createSecondaryOverlayFormats(app);
+}
+
+void updateOverlayFormats(App& app) {
+    app.releaseOverlayFormats();
+    updateUiFontFallback(app);
+
+    float scale = app.contentScale;
+
+    // Folder browser / title-bar tab strip format: always created eagerly
+    // because renderTabStrip draws on Frame 1.
+    app.dwriteFactory->CreateTextFormat(paint::uiFace(), nullptr,
+        DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+        13.0f * scale, L"en-us", &app.folderBrowserFormat);
+    if (app.folderBrowserFormat) {
+        app.folderBrowserFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        DWRITE_TRIMMING trimming = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+        IDWriteInlineObject* ellipsis = nullptr;
+        app.dwriteFactory->CreateEllipsisTrimmingSign(app.folderBrowserFormat, &ellipsis);
+        if (ellipsis) {
+            app.folderBrowserFormat->SetTrimming(&trimming, ellipsis);
+            ellipsis->Release();
+        }
+        useUiFontFallback(app, app.folderBrowserFormat);
+    }
+
+    app.editorRowMetricsWidth = -1.0f;
+    app.clearEditorLineLayoutCache();
+
+    if (!app.deferSecondaryFormats) {
+        createSecondaryOverlayFormats(app);
     }
 }
 
@@ -680,20 +851,21 @@ void ensureThemePreviewFormats(App& app) {
     if (!app.themePreviewFormats.empty()) return;
 
     float scale = app.contentScale;
+    // A card's specimen in the scale's sizes: 13, 12 and 11 (ui_scale.h)
     app.themePreviewFormats.resize(themeCount());
     for (int i = 0; i < themeCount(); i++) {
         // In the faces the theme will draw with
         D2DTheme t = themeAt(i);
         useInstalledFaces(app, t);
-        app.dwriteFactory->CreateTextFormat(t.fontFamily, nullptr,
+        app.dwriteFactory->CreateTextFormat(fontfaces::name(t.fontFamily), fontfaces::collection(t.fontFamily),
             DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-            14.0f * scale, L"en-us", &app.themePreviewFormats[i].name);
-        app.dwriteFactory->CreateTextFormat(t.fontFamily, nullptr,
+            13.0f * scale, L"en-us", &app.themePreviewFormats[i].name);
+        app.dwriteFactory->CreateTextFormat(fontfaces::name(t.fontFamily), fontfaces::collection(t.fontFamily),
             DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-            11.0f * scale, L"en-us", &app.themePreviewFormats[i].preview);
-        app.dwriteFactory->CreateTextFormat(t.codeFontFamily, nullptr,
+            12.0f * scale, L"en-us", &app.themePreviewFormats[i].preview);
+        app.dwriteFactory->CreateTextFormat(fontfaces::name(t.codeFontFamily), fontfaces::collection(t.codeFontFamily),
             DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-            10.0f * scale, L"en-us", &app.themePreviewFormats[i].code);
+            11.0f * scale, L"en-us", &app.themePreviewFormats[i].code);
         useUiFontFallback(app, app.themePreviewFormats[i].name);
         useUiFontFallback(app, app.themePreviewFormats[i].preview);
         useUiFontFallback(app, app.themePreviewFormats[i].code);
@@ -721,11 +893,62 @@ void createTypography(App& app) {
     }
 }
 
+namespace {
+HMONITOR windowMonitor(HWND window) { return MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST); }
+HRESULT monitorParams(IDWriteFactory* factory, HMONITOR monitor, IDWriteRenderingParams** params) {
+    return factory->CreateMonitorRenderingParams(monitor, params);
+}
+MonitorTextSource g_monitorText{windowMonitor, monitorParams};
+
+// Gives the target the text settings of `monitor`: its gamma, contrast and
+// subpixel order as ClearType's tuner left them, which differ from screen to
+// screen (a panel with its subpixels in another order shows coloured edges
+// under the primary monitor's). True when they are not the ones it had.
+bool setMonitorText(App& app, HMONITOR monitor) {
+    if (!app.renderTarget || !app.dwriteFactory) return false;
+    IDWriteRenderingParams* base = nullptr;
+    if (!monitor || FAILED(g_monitorText.paramsOf(app.dwriteFactory, monitor, &base)) || !base) {
+        base = nullptr;
+        app.dwriteFactory->CreateRenderingParams(&base);  // the primary monitor's
+    }
+    if (!base) return false;
+    const float gamma = base->GetGamma();
+    const float contrast = base->GetEnhancedContrast();
+    const int geometry = (int)base->GetPixelGeometry();
+    base->Release();
+
+    IDWriteRenderingParams* params = nullptr;
+    app.dwriteFactory->CreateCustomRenderingParams(
+        gamma, contrast,
+        1.0f,  // ClearType level
+        (DWRITE_PIXEL_GEOMETRY)geometry,
+        DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+        &params);
+    if (!params) return false;
+    app.renderTarget->SetTextRenderingParams(params);
+    params->Release();
+
+    const bool changed = gamma != app.textGamma || contrast != app.textContrast ||
+                         geometry != app.textPixelGeometry;
+    app.textMonitor = monitor;
+    app.textGamma = gamma;
+    app.textContrast = contrast;
+    app.textPixelGeometry = geometry;
+    return changed;
+}
+}  // namespace
+
 bool createRenderTarget(App& app) {
     // Layout and the lightbox now retain their own image references. Drop
     // every old-target drawing before recreating device resources (#220).
-    app.clearLayoutCache();
-    app.layoutDirty = true;
+    // On initial target creation, preserve a pre-built target-independent
+    // DirectWrite layout (which holds no render-target-bound bitmaps).
+    const bool hadPreviousTarget = (app.renderTarget != nullptr);
+    if (hadPreviousTarget || !app.layoutBitmaps.empty()) {
+        app.clearLayoutCache();
+        app.layoutDirty = true;
+    }
+    ++app.renderTargetGeneration;
     if (app.lightboxBitmap) {
         app.lightboxBitmap->Release();
         app.lightboxBitmap = nullptr;
@@ -792,60 +1015,111 @@ bool createRenderTarget(App& app) {
     app.renderTarget->QueryInterface(__uuidof(ID2D1DeviceContext),
         reinterpret_cast<void**>(&app.deviceContext));
 
-    // Enable high-quality text
+    // Enable high-quality text, smoothed for the window's monitor
     app.renderTarget->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
-
-    // Create custom rendering params for improved text quality
-    IDWriteRenderingParams* defaultParams = nullptr;
-    IDWriteRenderingParams* customParams = nullptr;
-
-    app.dwriteFactory->CreateRenderingParams(&defaultParams);
-    if (defaultParams) {
-        app.dwriteFactory->CreateCustomRenderingParams(
-            defaultParams->GetGamma(),
-            defaultParams->GetEnhancedContrast(),
-            1.0f,  // ClearType level
-            defaultParams->GetPixelGeometry(),
-            DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
-            &customParams
-        );
-        defaultParams->Release();
-
-        if (customParams) {
-            app.renderTarget->SetTextRenderingParams(customParams);
-            customParams->Release();
-        }
-    }
+    setMonitorText(app, g_monitorText.monitorOf(app.hwnd));
 
     return true;
 }
 
-// System font families for the theme editor font picker (#82). Enumerated
-// once per session, sorted, en-US names preferred with first-locale
-// fallback so localized-only families still appear.
+MonitorTextSource& monitorTextSource() { return g_monitorText; }
+
+bool followMonitorText(App& app, bool reread) {
+    if (!app.renderTarget || !app.hwnd) return false;
+    HMONITOR monitor = g_monitorText.monitorOf(app.hwnd);
+    // A window dragged about asks on every move: the same monitor is no work
+    if (monitor == app.textMonitor && !reread) return false;
+    return setMonitorText(app, monitor);
+}
+
+static std::wstring loweredLocale(std::wstring locale) {
+    for (auto& ch : locale) ch = static_cast<wchar_t>(towlower(ch));
+    return locale;
+}
+
+// Simplified and Traditional Chinese name a font differently: 1 and 2,
+// and 0 for every other language
+static int chineseScript(const std::wstring& locale) {
+    if (locale.rfind(L"zh", 0) != 0) return 0;
+    for (const wchar_t* traditional : {L"zh-tw", L"zh-hk", L"zh-mo", L"zh-hant"}) {
+        if (locale.rfind(traditional, 0) == 0) return 2;
+    }
+    return 1;
+}
+
+int fontNameChoice(const std::vector<std::wstring>& locales, const std::wstring& uiLocale) {
+    const std::wstring want = loweredLocale(uiLocale);
+    const std::wstring language = want.substr(0, want.find(L'-'));
+    int sameLanguage = -1, english = -1;
+    for (size_t i = 0; i < locales.size(); i++) {
+        const std::wstring have = loweredLocale(locales[i]);
+        if (have == want) return static_cast<int>(i);
+        if (sameLanguage < 0 && !language.empty() && have.substr(0, have.find(L'-')) == language &&
+            chineseScript(have) == chineseScript(want)) {
+            sameLanguage = static_cast<int>(i);
+        }
+        if (english < 0 && have == L"en-us") english = static_cast<int>(i);
+    }
+    if (sameLanguage >= 0) return sameLanguage;
+    if (english >= 0) return english;
+    return locales.empty() ? -1 : 0;
+}
+
+// System font families for the theme editor font picker (#82), sorted as
+// the interface's language sorts them. A theme keeps a family's en-US
+// name, or its first where it has none, so localized-only families still
+// appear; the list shows the name in the interface's language (#332).
+// Enumerated once, and again when the language changes.
 void enumerateSystemFontFamilies(App& app) {
-    if (!app.systemFontFamilies.empty() || !app.dwriteFactory) return;
+    if (!app.dwriteFactory) return;
+    if (!app.systemFontFamilies.empty() && app.systemFontLanguage == app.currentLanguageIndex) return;
+    app.systemFontFamilies.clear();
+    app.systemFontLabels.clear();
+    app.systemFontLanguage = app.currentLanguageIndex;
     IDWriteFontCollection* fonts = nullptr;
     if (FAILED(app.dwriteFactory->GetSystemFontCollection(&fonts)) || !fonts) return;
+    const std::wstring uiLocale = dateLocale(app.currentLanguageIndex);
+    struct Row { std::wstring family, label; };
+    std::vector<Row> rows;
     UINT32 count = fonts->GetFontFamilyCount();
-    app.systemFontFamilies.reserve(count);
+    rows.reserve(count);
     for (UINT32 i = 0; i < count; i++) {
         IDWriteFontFamily* family = nullptr;
         if (FAILED(fonts->GetFontFamily(i, &family)) || !family) continue;
         IDWriteLocalizedStrings* names = nullptr;
         if (SUCCEEDED(family->GetFamilyNames(&names)) && names) {
-            UINT32 index = 0;
-            BOOL exists = FALSE;
-            names->FindLocaleName(L"en-us", &index, &exists);
-            if (!exists) index = 0;
-            wchar_t name[128] = {};
-            if (SUCCEEDED(names->GetString(index, name, 128)) && name[0]) {
-                app.systemFontFamilies.push_back(name);
+            std::vector<std::wstring> locales, strings;
+            for (UINT32 n = 0; n < names->GetCount(); n++) {
+                UINT32 localeLength = 0, length = 0;
+                names->GetLocaleNameLength(n, &localeLength);
+                names->GetStringLength(n, &length);
+                std::wstring locale(localeLength + 1, L'\0'), name(length + 1, L'\0');
+                if (FAILED(names->GetLocaleName(n, locale.data(), localeLength + 1))) locale.clear();
+                if (FAILED(names->GetString(n, name.data(), length + 1))) name.clear();
+                locale.resize(wcslen(locale.c_str()));
+                name.resize(wcslen(name.c_str()));
+                locales.push_back(locale);
+                strings.push_back(name);
+            }
+            const int kept = fontNameChoice(locales, L"en-US");
+            const int shown = fontNameChoice(locales, uiLocale);
+            if (kept >= 0 && !strings[kept].empty()) {
+                rows.push_back({strings[kept], strings[shown].empty() ? strings[kept] : strings[shown]});
             }
             names->Release();
         }
         family->Release();
     }
     fonts->Release();
-    std::sort(app.systemFontFamilies.begin(), app.systemFontFamilies.end());
+    std::sort(rows.begin(), rows.end(), [&](const Row& a, const Row& b) {
+        const int order = CompareStringEx(uiLocale.c_str(), LINGUISTIC_IGNORECASE, a.label.c_str(),
+                                          static_cast<int>(a.label.size()), b.label.c_str(),
+                                          static_cast<int>(b.label.size()), nullptr, nullptr, 0);
+        if (order && order != CSTR_EQUAL) return order == CSTR_LESS_THAN;
+        return a.label != b.label ? a.label < b.label : a.family < b.family;
+    });
+    for (auto& row : rows) {
+        app.systemFontFamilies.push_back(std::move(row.family));
+        app.systemFontLabels.push_back(std::move(row.label));
+    }
 }

@@ -5,6 +5,9 @@
 // no external assets: local images are embedded as data URIs.
 
 #include "export.h"
+#include "css.h"
+#include "page_style.h"
+#include "font_faces.h"
 
 #include "editor.h"
 #include "file_utils.h"
@@ -16,6 +19,7 @@
 #include "mermaid.h"
 #include "mermaid_ext.h"
 #include "render.h"
+#include "syntax.h"
 #include "utils.h"
 #include "plantuml.h"
 #include "plantuml_app.h"
@@ -188,8 +192,9 @@ WrappedLines wrapLines(App& app, const std::wstring& text, float wrapWidth,
     if (text.empty() || !app.dwriteFactory) return out;
     constexpr float kHuge = 100000.0f;
     IDWriteTextFormat* format = nullptr;
+    const wchar_t* family = style.mono ? app.theme.codeFontFamily : app.theme.fontFamily;
     app.dwriteFactory->CreateTextFormat(
-        style.mono ? app.theme.codeFontFamily : app.theme.fontFamily, nullptr,
+        fontfaces::name(family), fontfaces::collection(family),
         style.bold ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
         style.italic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_STRETCH_NORMAL, diagramFontSize(style, scale), L"en-us",
@@ -316,15 +321,15 @@ struct FlowStyle {
     float strokeWidth = 1.5f;
     bool customFill = false;
     bool customStroke = false;
-    bool customText = false;
 };
 
 FlowStyle flowResolveStyle(const App& app, const mermaid::Diagram& diagram,
                            const mermaid::Node& node, float scale) {
     FlowStyle resolved;
-    resolved.fill = app.theme.codeBackground;
-    resolved.stroke = app.theme.accent;
-    resolved.text = app.theme.text;
+    const FlowchartColors colors = flowchartColors(app);
+    resolved.fill = colors.nodeFill;
+    resolved.stroke = colors.nodeBorder;
+    resolved.text = colors.nodeText;
     resolved.strokeWidth = 1.5f * scale;
     auto apply = [&](const mermaid::Style& style) {
         if (style.hasFill) {
@@ -335,10 +340,7 @@ FlowStyle flowResolveStyle(const App& app, const mermaid::Diagram& diagram,
             resolved.stroke = flowColor(style.stroke);
             resolved.customStroke = true;
         }
-        if (style.hasText) {
-            resolved.text = flowColor(style.text);
-            resolved.customText = true;
-        }
+        if (style.hasText) resolved.text = flowColor(style.text);
         if (style.hasStrokeWidth) {
             resolved.strokeWidth = style.strokeWidth * scale;
         }
@@ -476,14 +478,15 @@ mermaidext::Built buildFlowchartPrims(App& app, const std::string& source,
         styles.push_back(flowResolveStyle(app, diagram, node, scale));
     }
 
-    bool vertical = diagram.direction == mermaid::Direction::TopToBottom ||
-                    diagram.direction == mermaid::Direction::BottomToTop;
     struct FlowEdgeLabel {
         std::wstring text;
         float width = 0.0f;
         float height = 0.0f;
     };
-    float rankGap = 78.0f * scale;
+    // The viewer's distances; the layout widens a rank gap to the labels
+    // that sit in it
+    mermaid::LayoutOptions layoutOptions = mermaid::drawingOptions(scale);
+    layoutOptions.edgeLabels.resize(diagram.edges.size());
     std::vector<FlowEdgeLabel> edgeLabels(diagram.edges.size());
     for (size_t i = 0; i < diagram.edges.size(); i++) {
         if (diagram.edges[i].label.empty()) continue;
@@ -494,9 +497,13 @@ mermaidext::Built buildFlowchartPrims(App& app, const std::string& source,
         // Sized as in the viewer (#281): a pixel of slack, and a word longer
         // than the cap widens the label, up to twice the cap, rather than
         // break in the middle
-        edgeLabel.width = std::min(
-            180.0f * scale,
-            std::max(60.0f * scale, std::ceil(single.width) + 1.0f + labelPadX * 2.0f));
+        // Each value by name, as in the viewer: MSVC 19.52 made 0 of this
+        // nested in std::min(std::max()) there
+        const float labelNatural = std::ceil(single.width) + 1.0f + labelPadX * 2.0f;
+        const float labelLeast = 60.0f * scale;
+        const float labelMost = 180.0f * scale;
+        edgeLabel.width = labelNatural < labelLeast ? labelLeast
+                        : labelNatural > labelMost ? labelMost : labelNatural;
         edgeLabel.width = std::max(
             edgeLabel.width,
             std::min(360.0f * scale, std::ceil(single.minWidth) + 1.0f + labelPadX * 2.0f));
@@ -505,58 +512,34 @@ mermaidext::Built buildFlowchartPrims(App& app, const std::string& source,
             textStyle, scale);
         edgeLabel.height =
             std::max(28.0f * scale, wrapped.height + labelPadY * 2.0f);
-        float labelExtent = vertical ? edgeLabel.height : edgeLabel.width;
-        rankGap = std::max(rankGap, labelExtent + 20.0f * scale);
+        layoutOptions.edgeLabels[i] = {edgeLabel.width, edgeLabel.height};
+    }
+
+    // As in the viewer: a block is as wide as its title at least
+    layoutOptions.groupTitles.reserve(diagram.subgraphs.size());
+    for (const auto& subgraph : diagram.subgraphs) {
+        WrappedLines title =
+            wrapLines(app, toWide(subgraph.label), 0.0f, textStyle, scale);
+        layoutOptions.groupTitles.push_back(
+            std::min(std::ceil(title.width) + 1.0f, 360.0f * scale) + 16.0f * scale);
     }
 
     mermaid::Layout graphLayout =
-        mermaid::layout(diagram, nodeSizes, 32.0f * scale, rankGap);
+        mermaid::layout(diagram, nodeSizes, layoutOptions);
     if (graphLayout.nodes.size() != diagram.nodes.size()) return result;
-    const auto& nodeRects = graphLayout.nodes;
+    // Nodes, subgraph group boxes and edges exactly as the viewer has them
+    const mermaid::Placement placed =
+        mermaid::place(diagram, graphLayout, layoutOptions, 0.0f, 0.0f);
+    if (placed.nodes.size() != diagram.nodes.size()) return result;
+    const auto& nodeRects = placed.nodes;
+    const auto& subBoxes = placed.groups;
 
-    // Subgraph group boxes, finalized leaves-first exactly like the viewer
-    constexpr float kNoBox = 3.0e38f;
-    std::vector<mermaid::Rect> subBoxes(
-        diagram.subgraphs.size(), {kNoBox, kNoBox, -kNoBox, -kNoBox});
-    {
-        const float boxPad = 10.0f * scale;
-        const float titleHeight = 20.0f * scale;
-        auto grow = [](mermaid::Rect& box, const mermaid::Rect& rect) {
-            box.left = std::min(box.left, rect.left);
-            box.top = std::min(box.top, rect.top);
-            box.right = std::max(box.right, rect.right);
-            box.bottom = std::max(box.bottom, rect.bottom);
-        };
-        for (size_t sub = diagram.subgraphs.size(); sub-- > 0;) {
-            for (size_t node : diagram.subgraphs[sub].nodes) {
-                if (node < nodeRects.size()) {
-                    grow(subBoxes[sub], nodeRects[node]);
-                }
-            }
-            for (size_t c = sub + 1; c < diagram.subgraphs.size(); c++) {
-                if (diagram.subgraphs[c].parent == sub &&
-                    subBoxes[c].left != kNoBox) {
-                    grow(subBoxes[sub], subBoxes[c]);
-                }
-            }
-            if (subBoxes[sub].left == kNoBox) continue;
-            subBoxes[sub].left -= boxPad;
-            subBoxes[sub].top -= boxPad + titleHeight;
-            subBoxes[sub].right += boxPad;
-            subBoxes[sub].bottom += boxPad;
-        }
-    }
-
-    D2D1_COLOR_F connectorColor = app.theme.text;
-    connectorColor.a = app.theme.isDark ? 0.7f : 0.6f;
-    D2D1_COLOR_F chipStroke = connectorColor;
-    chipStroke.a *= 0.6f;
-    D2D1_COLOR_F groupFill = app.theme.codeBackground;
-    groupFill.a *= 0.55f;
-    D2D1_COLOR_F groupBorder = app.theme.text;
-    groupBorder.a = 0.28f;
-    D2D1_COLOR_F groupTitle = app.theme.text;
-    groupTitle.a = 0.78f;
+    const FlowchartColors colors = flowchartColors(app);
+    D2D1_COLOR_F connectorColor = colors.line;
+    D2D1_COLOR_F chipStroke = colors.labelBorder;
+    D2D1_COLOR_F groupFill = colors.clusterFill;
+    D2D1_COLOR_F groupBorder = colors.clusterBorder;
+    D2D1_COLOR_F groupTitle = colors.clusterText;
 
     struct FlowConn {
         std::vector<D2D1_POINT_2F> points;
@@ -575,132 +558,25 @@ mermaidext::Built buildFlowchartPrims(App& app, const std::string& source,
     float boundsL = 0.0f, boundsT = 0.0f;
     float boundsR = graphLayout.width, boundsB = graphLayout.height;
     for (const auto& box : subBoxes) {
-        if (box.left == kNoBox) continue;
+        if (mermaid::isEmpty(box)) continue;
         boundsL = std::min(boundsL, box.left);
         boundsT = std::min(boundsT, box.top);
         boundsR = std::max(boundsR, box.right);
         boundsB = std::max(boundsB, box.bottom);
     }
-    // A node's left side at mid-height, where a notch has its tip
-    auto leftSide = [&](size_t node) {
-        const auto& rect = nodeRects[node];
-        return rect.left + mermaid::leftNotch(diagram.nodes[node].shape,
-                                              rect.bottom - rect.top);
-    };
-    size_t exteriorLane = 0;
-    std::vector<mermaid::Rect> placedLabelRects;
-    placedLabelRects.reserve(diagram.edges.size());
     for (size_t edgeIndex = 0; edgeIndex < diagram.edges.size(); edgeIndex++) {
         const auto& edge = diagram.edges[edgeIndex];
         if (edge.from >= nodeRects.size() || edge.to >= nodeRects.size())
             continue;
-        const auto& from = nodeRects[edge.from];
-        const auto& to = nodeRects[edge.to];
+        const mermaid::EdgeRoute& route = placed.edges[edgeIndex];
         FlowConn conn;
         conn.stroke = 1.4f * scale * edge.strokeScale;
         conn.directed = edge.directed;
         conn.dashed = edge.dashed;
 
-        float fromCenterX = (from.left + from.right) * 0.5f;
-        float fromCenterY = (from.top + from.bottom) * 0.5f;
-        float toCenterX = (to.left + to.right) * 0.5f;
-        float toCenterY = (to.top + to.bottom) * 0.5f;
-        bool selfLoop = edge.from == edge.to;
-        bool skipsRanks = false;
-        if (edge.from < graphLayout.ranks.size() &&
-            edge.to < graphLayout.ranks.size()) {
-            size_t fromRank = graphLayout.ranks[edge.from];
-            size_t toRank = graphLayout.ranks[edge.to];
-            skipsRanks = (fromRank < toRank ? toRank - fromRank
-                                            : fromRank - toRank) > 1;
-        }
-
-        if (vertical) {
-            bool topToBottom =
-                diagram.direction == mermaid::Direction::TopToBottom;
-            bool forward = !selfLoop && !skipsRanks &&
-                (topToBottom ? toCenterY > fromCenterY
-                             : toCenterY < fromCenterY);
-            if (selfLoop) {
-                float lane = (36.0f + exteriorLane++ * 14.0f) * scale;
-                D2D1_POINT_2F start = D2D1::Point2F(from.right, fromCenterY);
-                D2D1_POINT_2F end = D2D1::Point2F(fromCenterX, from.bottom);
-                float laneX = from.right + lane;
-                float laneY = from.bottom + lane;
-                conn.points = {
-                    start,
-                    D2D1::Point2F(laneX, start.y),
-                    D2D1::Point2F(laneX, laneY),
-                    D2D1::Point2F(end.x, laneY),
-                    end,
-                };
-            } else if (forward) {
-                D2D1_POINT_2F start = D2D1::Point2F(
-                    fromCenterX, topToBottom ? from.bottom : from.top);
-                D2D1_POINT_2F end = D2D1::Point2F(
-                    toCenterX, topToBottom ? to.top : to.bottom);
-                float middleY = (start.y + end.y) * 0.5f;
-                conn.points = {
-                    start,
-                    D2D1::Point2F(start.x, middleY),
-                    D2D1::Point2F(end.x, middleY),
-                    end,
-                };
-            } else {
-                float lane = (36.0f + exteriorLane++ * 14.0f) * scale;
-                D2D1_POINT_2F start = D2D1::Point2F(from.right, fromCenterY);
-                D2D1_POINT_2F end = D2D1::Point2F(to.right, toCenterY);
-                float laneX = std::max(from.right, to.right) + lane;
-                conn.points = {
-                    start,
-                    D2D1::Point2F(laneX, start.y),
-                    D2D1::Point2F(laneX, end.y),
-                    end,
-                };
-            }
-        } else {
-            bool leftToRight =
-                diagram.direction == mermaid::Direction::LeftToRight;
-            bool forward = !selfLoop && !skipsRanks &&
-                (leftToRight ? toCenterX > fromCenterX
-                             : toCenterX < fromCenterX);
-            if (selfLoop) {
-                float lane = (36.0f + exteriorLane++ * 14.0f) * scale;
-                D2D1_POINT_2F start = D2D1::Point2F(fromCenterX, from.bottom);
-                D2D1_POINT_2F end = D2D1::Point2F(from.right, fromCenterY);
-                float laneX = from.right + lane;
-                float laneY = from.bottom + lane;
-                conn.points = {
-                    start,
-                    D2D1::Point2F(start.x, laneY),
-                    D2D1::Point2F(laneX, laneY),
-                    D2D1::Point2F(laneX, end.y),
-                    end,
-                };
-            } else if (forward) {
-                D2D1_POINT_2F start = D2D1::Point2F(
-                    leftToRight ? from.right : leftSide(edge.from), fromCenterY);
-                D2D1_POINT_2F end = D2D1::Point2F(
-                    leftToRight ? leftSide(edge.to) : to.right, toCenterY);
-                float middleX = (start.x + end.x) * 0.5f;
-                conn.points = {
-                    start,
-                    D2D1::Point2F(middleX, start.y),
-                    D2D1::Point2F(middleX, end.y),
-                    end,
-                };
-            } else {
-                float lane = (36.0f + exteriorLane++ * 14.0f) * scale;
-                D2D1_POINT_2F start = D2D1::Point2F(fromCenterX, from.bottom);
-                D2D1_POINT_2F end = D2D1::Point2F(toCenterX, to.bottom);
-                float laneY = std::max(from.bottom, to.bottom) + lane;
-                conn.points = {
-                    start,
-                    D2D1::Point2F(start.x, laneY),
-                    D2D1::Point2F(end.x, laneY),
-                    end,
-                };
-            }
+        conn.points.reserve(route.points.size());
+        for (const auto& point : route.points) {
+            conn.points.push_back(D2D1::Point2F(point.x, point.y));
         }
 
         for (const auto& point : conn.points) {
@@ -710,42 +586,9 @@ mermaidext::Built buildFlowchartPrims(App& app, const std::string& source,
             boundsB = std::max(boundsB, point.y + arrowSize);
         }
 
-        if (!edge.label.empty()) {
+        if (route.hasLabel) {
             const auto& edgeLabel = edgeLabels[edgeIndex];
-            size_t middle = conn.points.size() / 2;
-            const auto& middleStart = conn.points[middle - 1];
-            const auto& middleEnd = conn.points[middle];
-            float centerX = (middleStart.x + middleEnd.x) * 0.5f;
-            float centerY = (middleStart.y + middleEnd.y) * 0.5f;
-            auto chipAt = [&](float cx, float cy) {
-                return mermaid::Rect{
-                    cx - edgeLabel.width * 0.5f, cy - edgeLabel.height * 0.5f,
-                    cx + edgeLabel.width * 0.5f, cy + edgeLabel.height * 0.5f};
-            };
-            mermaid::Rect labelRect = chipAt(centerX, centerY);
-            bool segVertical = std::abs(middleEnd.x - middleStart.x) <
-                               std::abs(middleEnd.y - middleStart.y);
-            float stepX =
-                segVertical ? 0.0f : edgeLabel.width + 8.0f * scale;
-            float stepY =
-                segVertical ? edgeLabel.height + 8.0f * scale : 0.0f;
-            auto overlapsPlaced = [&](const mermaid::Rect& rect) {
-                for (const auto& placed : placedLabelRects) {
-                    if (rect.left < placed.right && rect.right > placed.left &&
-                        rect.top < placed.bottom && rect.bottom > placed.top) {
-                        return true;
-                    }
-                }
-                return false;
-            };
-            for (int attempt = 1;
-                 attempt <= 8 && overlapsPlaced(labelRect); attempt++) {
-                float direction = (attempt % 2 == 1) ? 1.0f : -1.0f;
-                float magnitude = (float)((attempt + 1) / 2);
-                labelRect = chipAt(centerX + stepX * direction * magnitude,
-                                   centerY + stepY * direction * magnitude);
-            }
-            placedLabelRects.push_back(labelRect);
+            const mermaid::Rect& labelRect = route.label;
             boundsL = std::min(boundsL, labelRect.left);
             boundsT = std::min(boundsT, labelRect.top);
             boundsR = std::max(boundsR, labelRect.right);
@@ -760,7 +603,7 @@ mermaidext::Built buildFlowchartPrims(App& app, const std::string& source,
     std::vector<Prim> texts;
     for (size_t sub = 0; sub < subBoxes.size(); sub++) {
         const auto& box = subBoxes[sub];
-        if (box.left == kNoBox) continue;
+        if (mermaid::isEmpty(box)) continue;
         Prim fill;
         fill.type = PrimType::Rect;
         fill.x1 = box.left;
@@ -847,13 +690,24 @@ mermaidext::Built buildFlowchartPrims(App& app, const std::string& source,
         box.stroke = Role::Custom;
         primCustom(box, chipStroke);
         box.strokeWidth = 1.2f * scale;
+        if (app.theme.mermaid.edgeLabel) {
+            // A fill of its own (--mermaid-edge-label-background): a prim
+            // holds one custom colour, so the fill goes first on its own
+            Prim fill = box;
+            fill.fill = Role::Custom;
+            fill.stroke = Role::None;
+            primCustom(fill, colors.labelFill);
+            result.prims.push_back(std::move(fill));
+            box.fill = Role::None;
+        }
         result.prims.push_back(std::move(box));
 
         Prim label;
         label.type = PrimType::Text;
         label.text = toUtf8(chip.text);
         label.style = textStyle;
-        label.fill = Role::Text;
+        label.fill = Role::Custom;
+        primCustom(label, colors.labelText);
         label.x1 = chip.rect.left + labelPadX;
         label.y1 = chip.rect.top + labelPadY;
         label.x2 = chip.rect.right - labelPadX;
@@ -906,12 +760,9 @@ mermaidext::Built buildFlowchartPrims(App& app, const std::string& source,
         label.type = PrimType::Text;
         label.text = toUtf8(labels[i]);
         label.style = textStyle;
-        if (style.customText) {
-            label.fill = Role::Custom;
-            primCustom(label, style.text);
-        } else {
-            label.fill = Role::Text;
-        }
+        // A node's own text colour, else the flowchart's
+        label.fill = Role::Custom;
+        primCustom(label, style.text);
         label.x1 = rect.left +
                    mermaid::leftNotch(node.shape, rect.bottom - rect.top) + insetX;
         label.y1 = rect.top + insetY;
@@ -959,7 +810,7 @@ mermaidext::Built buildDiagramPrims(App& app, const std::string& sourceUtf8,
         const wchar_t* family =
             style.mono ? app.theme.codeFontFamily : app.theme.fontFamily;
         app.dwriteFactory->CreateTextFormat(
-            family, nullptr,
+            fontfaces::name(family), fontfaces::collection(family),
             style.bold ? DWRITE_FONT_WEIGHT_SEMI_BOLD
                        : DWRITE_FONT_WEIGHT_NORMAL,
             style.italic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL,
@@ -1068,6 +919,7 @@ struct ExportCtx {
     // Cumulative PlantUML render time left in this export; shared across
     // all fences through the recursion (see plantumlFenceSvg).
     int plantumlBudgetMsLeft = kPlantumlExportBudgetMs;
+    std::map<std::string, int> headingSlugs;  // ids given so far, as the page counts them
 };
 
 void walk(ExportCtx& ctx, const ElementPtr& elem);
@@ -1113,16 +965,12 @@ std::string plantumlFenceSvg(ExportCtx& ctx, const std::string& code) {
     const std::wstring toolPath = ctx.app.plantumlTool.isJar
                                       ? ctx.app.plantumlTool.jar
                                       : ctx.app.plantumlTool.program;
-    mermaidext::Prim colorPrim{};
     const std::string preambleText = plantuml::preamble(
         wideToUtf8Str(ctx.app.theme.fontFamily), kDiagramFontSize,
-        colorHexNoHash(
-            resolveDiagramRole(ctx.app, colorPrim, mermaidext::Role::Text)),
+        colorHexNoHash(plantumlRoleColor(ctx.app, mermaidext::Role::Text)),
         ctx.app.theme.isDark,
-        colorHexNoHash(
-            resolveDiagramRole(ctx.app, colorPrim, mermaidext::Role::Fill)),
-        colorHexNoHash(
-            resolveDiagramRole(ctx.app, colorPrim, mermaidext::Role::Stroke)));
+        colorHexNoHash(plantumlRoleColor(ctx.app, mermaidext::Role::Fill)),
+        colorHexNoHash(plantumlRoleColor(ctx.app, mermaidext::Role::Stroke)));
 
     std::string sourceWithPreamble = code;
     if (!plantuml::injectPreamble(sourceWithPreamble, preambleText)) return {};
@@ -1201,13 +1049,17 @@ void emitImage(ExportCtx& ctx, const ElementPtr& elem) {
 }
 
 void emitMath(ExportCtx& ctx, const ElementPtr& elem, bool display) {
-    std::wstring tex = toWide(elem->text);
+    std::wstring tex = mathResolveRefs(toWide(elem->text), ctx.app.mathLabels);
     MathBoxPtr box = mathParse(ctx.app, tex, display ? 18.0f : 16.0f, display);
     if (box) {
         std::string svg =
             mathBoxSvg(box, "currentColor", ctx.bodyFontCss);
         if (display) {
-            ctx.out += "<div class=\"math-display\">" + svg + "</div>";
+            // A \tag's number at the line's right (#314)
+            std::string number;
+            if (MathBoxPtr tag = mathBoxTag(box))
+                number = "<span class=\"math-tag\">" + mathBoxSvg(tag, "currentColor", ctx.bodyFontCss) + "</span>";
+            ctx.out += "<div class=\"math-display\">" + svg + number + "</div>";
         } else {
             ctx.out += "<span class=\"math-inline\">" + svg + "</span>";
         }
@@ -1218,6 +1070,72 @@ void emitMath(ExportCtx& ctx, const ElementPtr& elem, bool display) {
         ctx.out += "<pre><code>$$" + htmlEscape(elem->text) + "$$</code></pre>";
     } else {
         ctx.out += "<code>$" + htmlEscape(elem->text) + "$</code>";
+    }
+}
+
+// The class a CSS theme colours a token by (docs/css-themes.md): what the
+// built-in themes' sheets and themes_css.cpp name it. Plain text and
+// operators are the block's own colour and get no span
+const char* tokenClass(SyntaxTokenType type) {
+    switch (type) {
+        case SyntaxTokenType::Keyword:     return "keyword";
+        case SyntaxTokenType::String:      return "string";
+        case SyntaxTokenType::Comment:     return "comment";
+        case SyntaxTokenType::Number:      return "number";
+        case SyntaxTokenType::Function:    return "function";
+        case SyntaxTokenType::TypeName:    return "class-name";
+        case SyntaxTokenType::ControlFlow: return "control";
+        default:                           return nullptr;
+    }
+}
+
+// A fenced block's text as the page colours it (#341): each line through
+// the lexer the page uses, its tokens in <span class="token keyword"> and
+// the like, which the theme's sheet and themeCss() colour. Every character
+// of the code is written, in order: the text of the block is what it was.
+// A language the page has no lexer for is written plain
+void appendCode(std::string& out, const std::string& code, int language) {
+    if (language <= 0) {
+        out += htmlEscape(code);
+        return;
+    }
+    const std::wstring wide = toWide(code);
+    SyntaxState state;
+    std::vector<SyntaxToken> tokens;
+    const char* open = nullptr;  // the class of the span being written
+    auto write = [&](std::wstring_view piece, const char* cls) {
+        if (piece.empty()) return;
+        if (cls != open) {
+            if (open) out += "</span>";
+            if (cls) out += std::string("<span class=\"token ") + cls + "\">";
+            open = cls;
+        }
+        out += htmlEscape(toUtf8(std::wstring(piece)));
+    };
+    size_t lineStart = 0;
+    while (lineStart < wide.size()) {
+        size_t lineEnd = wide.find(L'\n', lineStart);
+        if (lineEnd == std::wstring::npos) lineEnd = wide.size();
+        size_t length = lineEnd - lineStart;
+        if (length > 0 && wide[lineStart + length - 1] == L'\r') --length;
+        const std::wstring_view line(wide.data() + lineStart, length);
+        tokenizeLineInto(line, language, state, tokens);
+        size_t at = 0;  // how much of the line is written
+        for (const SyntaxToken& token : tokens) {
+            if (token.text.empty()) continue;
+            const size_t from = static_cast<size_t>(token.text.data() - line.data());
+            if (from < at || from + token.text.size() > line.size()) continue;  // not a stretch of this line
+            write(line.substr(at, from - at), nullptr);
+            write(token.text, tokenClass(token.tokenType));
+            at = from + token.text.size();
+        }
+        write(line.substr(at), nullptr);
+        // The line's end, as written: no span runs over it
+        if (open) out += "</span>";
+        open = nullptr;
+        const size_t next = std::min(wide.size(), lineEnd + 1);
+        out += htmlEscape(toUtf8(wide.substr(lineStart + length, next - lineStart - length)));
+        lineStart = next;
     }
 }
 
@@ -1246,6 +1164,47 @@ void walk(ExportCtx& ctx, const ElementPtr& elem) {
             break;
         case ElementType::Properties:
             break;  // frontmatter stays out of the export, like print
+        case ElementType::Figure:
+            ctx.out += elem->language == "tbl" ? "<figure class=\"table\"" : "<figure";
+            if (!elem->title.empty()) ctx.out += " id=\"" + htmlEscape(elem->title) + "\"";
+            ctx.out += ">\n";
+            walkChildren(ctx, elem);
+            ctx.out += "</figure>\n";
+            break;
+        case ElementType::Caption:
+            ctx.out += "<figcaption>";
+            walkChildren(ctx, elem);
+            ctx.out += "</figcaption>\n";
+            break;
+        // Citations and references in pandoc's own markup
+        case ElementType::Citation:
+            ctx.out += "<span class=\"citation\" data-cites=\"" + htmlEscape(elem->language) + "\">";
+            if (!elem->url.empty()) ctx.out += "<a href=\"" + htmlEscape(elem->url) + "\" role=\"doc-biblioref\">";
+            walkChildren(ctx, elem);
+            if (!elem->url.empty()) ctx.out += "</a>";
+            ctx.out += "</span>";
+            break;
+        case ElementType::CrossReference:
+            if (!elem->url.empty()) ctx.out += "<a href=\"" + htmlEscape(elem->url) + "\">";
+            walkChildren(ctx, elem);
+            if (!elem->url.empty()) ctx.out += "</a>";
+            break;
+        case ElementType::Bibliography:
+            ctx.out += std::string("<div id=\"refs\" class=\"references csl-bib-body") +
+                       (elem->language == "hanging" ? " hanging-indent" : "") + "\" role=\"list\">\n";
+            walkChildren(ctx, elem);
+            ctx.out += "</div>\n";
+            break;
+        case ElementType::BibEntry:
+            ctx.out += "<div id=\"" + htmlEscape(elem->title) + "\" class=\"csl-entry\" role=\"listitem\">";
+            if (!elem->text.empty()) {
+                ctx.out += "<div class=\"csl-left-margin\">" + htmlEscape(elem->text) +
+                           "</div><div class=\"csl-right-inline\">";
+            }
+            walkChildren(ctx, elem);
+            if (!elem->text.empty()) ctx.out += "</div>";
+            ctx.out += "</div>\n";
+            break;
         case ElementType::Paragraph:
             ctx.out += elem->language == "footnote-backlinks" ? "<p class=\"footnote-backlinks\">" : "<p>";
             walkChildren(ctx, elem);
@@ -1253,7 +1212,26 @@ void walk(ExportCtx& ctx, const ElementPtr& elem) {
             break;
         case ElementType::Heading: {
             int level = std::max(1, std::min(6, elem->level));
-            ctx.out += "<h" + std::to_string(level) + ">";
+            // The id the page gives it, so links to #a-heading and #sec:id
+            // work in the browser too: its {#id}, else its slug
+            std::string id = elem->title;
+            if (id.empty()) {
+                std::wstring words;
+                std::function<void(const ElementPtr&)> collect = [&](const ElementPtr& e) {
+                    if (e->type == ElementType::Text) {
+                        if (e->language != "section-number") words += toWide(e->text);
+                    } else {
+                        for (const auto& c : e->children) collect(c);
+                    }
+                };
+                collect(elem);
+                words.erase(0, words.find_first_not_of(L' '));  // the space after a number
+                const std::string base = slugifyHeading(words);
+                int& n = ctx.headingSlugs[base];
+                id = n == 0 ? base : base + "-" + std::to_string(n);
+                ++n;
+            }
+            ctx.out += "<h" + std::to_string(level) + (id.empty() ? std::string() : " id=\"" + htmlEscape(id) + "\"") + ">";
             walkChildren(ctx, elem);
             ctx.out += "</h" + std::to_string(level) + ">\n";
             break;
@@ -1302,11 +1280,11 @@ void walk(ExportCtx& ctx, const ElementPtr& elem) {
                     " class=\"language-" + htmlEscape(elem->language) + "\"";
             }
             ctx.out += ">";
+            std::string code;
             for (const auto& child : elem->children) {
-                if (child->type == ElementType::Text) {
-                    ctx.out += htmlEscape(child->text);
-                }
+                if (child->type == ElementType::Text) code += child->text;
             }
+            appendCode(ctx.out, code, detectLanguage(toWide(elem->language)));
             ctx.out += "</code></pre>\n";
             break;
         }
@@ -1376,16 +1354,29 @@ void walk(ExportCtx& ctx, const ElementPtr& elem) {
         case ElementType::HorizontalRule:
             ctx.out += "<hr/>\n";
             break;
-        case ElementType::Table:
+        case ElementType::Table: {
+            // A pipe table's first row is its header. A table written in
+            // HTML (#325) has the header cells it marks, cells over
+            // several columns or rows, and may have a caption
+            const TableGrid grid = tableGrid(*elem);
+            size_t next = 0;
             ctx.out += "<table>\n";
-            for (size_t i = 0; i < elem->children.size(); i++) {
-                const auto& row = elem->children[i];
+            for (const auto& row : elem->children) {
+                if (row->type == ElementType::Caption) {
+                    ctx.out += "<caption>";
+                    walkChildren(ctx, row);
+                    ctx.out += "</caption>\n";
+                }
                 if (row->type != ElementType::TableRow) continue;
                 ctx.out += "<tr>";
-                const char* cellTag = i == 0 ? "th" : "td";
                 for (const auto& cell : row->children) {
-                    if (cell->type != ElementType::TableCell) continue;
+                    // A cell past the grid's last column has no place
+                    if (next >= grid.cells.size() || grid.cells[next].cell != cell.get()) continue;
+                    const TableGrid::Cell& at = grid.cells[next++];
+                    const char* cellTag = at.header ? "th" : "td";
                     ctx.out += std::string("<") + cellTag;
+                    if (at.colSpan > 1) ctx.out += " colspan=\"" + std::to_string(at.colSpan) + "\"";
+                    if (at.rowSpan > 1) ctx.out += " rowspan=\"" + std::to_string(at.rowSpan) + "\"";
                     if (cell->align == 2) ctx.out += " align=\"center\"";
                     else if (cell->align == 3) ctx.out += " align=\"right\"";
                     ctx.out += ">";
@@ -1396,6 +1387,7 @@ void walk(ExportCtx& ctx, const ElementPtr& elem) {
             }
             ctx.out += "</table>\n";
             break;
+        }
         case ElementType::TableRow:
         case ElementType::TableCell:
             walkChildren(ctx, elem);  // reached only outside a Table
@@ -1404,7 +1396,11 @@ void walk(ExportCtx& ctx, const ElementPtr& elem) {
             walkChildren(ctx, elem);
             break;
         case ElementType::Text:
-            ctx.out += htmlEscape(elem->text);
+            if (elem->language == "section-number") {
+                ctx.out += "<span class=\"header-section-number\">" + htmlEscape(elem->text) + "</span>";
+            } else {
+                ctx.out += htmlEscape(elem->text);
+            }
             break;
         case ElementType::Code:
             ctx.out += "<code>";
@@ -1540,7 +1536,17 @@ std::string themeCss(const App& app, const std::string& bodyFont,
            ";padding:2px 6px;border-radius:4px;font-size:0.9em;}";
     css += "pre{background:" + colorCss(t.codeBackground) +
            ";padding:14px 16px;border-radius:8px;overflow-x:auto;}";
+    // Long lines wrap as they do in the viewer (#324); off, the block
+    // scrolls sideways
+    if (app.wrapCode) css += "pre{white-space:pre-wrap;overflow-wrap:anywhere;}";
     css += "pre code{background:none;padding:0;}";
+    // The colours of a code block's tokens, as the page draws them (#341).
+    // A CSS theme's own .token rules follow in its sheet and say the same
+    for (SyntaxTokenType type : {SyntaxTokenType::Keyword, SyntaxTokenType::String, SyntaxTokenType::Comment,
+                                 SyntaxTokenType::Number, SyntaxTokenType::Function, SyntaxTokenType::TypeName,
+                                 SyntaxTokenType::ControlFlow}) {
+        css += std::string(".token.") + tokenClass(type) + "{color:" + colorCss(getTokenColor(t, type)) + ";}";
+    }
     if (t.inlineCode) {
         css += "pre code{color:" + colorCss(t.code) + ";}";
         css += "a code{color:inherit;}";
@@ -1573,20 +1579,39 @@ std::string themeCss(const App& app, const std::string& bodyFont,
         }
     }
     css += "table{border-collapse:collapse;margin:1em 0;}";
+    // Scholar's numbered figures and captioned tables
+    D2D1_COLOR_F captionText = t.text;
+    captionText.a = 0.8f;
+    css += "figure{margin:1em 0;}figure p{margin:0;}figure table{margin:.4em 0;}"
+           "figcaption{color:" + colorCss(captionText) + ";margin:.4em 0 1em;}";
+    // ... and its references, as pandoc lays them out
+    css += ".citation a,a[role=doc-biblioref]{text-decoration:none;}"
+           ".csl-entry{margin:.5em 0;}.hanging-indent .csl-entry{padding-left:2em;text-indent:-2em;}"
+           ".csl-left-margin{float:left;min-width:2.5em;padding-right:.5em;}"
+           ".csl-right-inline{margin-left:3em;}";
     css += "th,td{border:1px solid " + colorCss(border) +
            ";padding:6px 13px;}";
     css += "th{background:" + colorCss(t.codeBackground) + ";}";
-    css += "hr{border:none;border-top:1px solid " + colorCss(border) +
+    css += "hr{border:none;border-top:1px solid " + colorCss(t.rule ? *t.rule : border) +
            ";margin:24px 0;}";
     css += "img{max-width:100%;}";
     css += "li.task{list-style:none;margin-left:-20px;}";
     css += ".diagram{text-align:center;margin:1em 0;overflow-x:auto;}";
-    css += ".math-display{text-align:center;margin:1em 0;}";
+    css += ".math-display{text-align:center;margin:1em 0;position:relative;}";
+    css += ".math-tag{position:absolute;right:0;top:50%;transform:translateY(-50%);}";
     css += ".math-inline svg{vertical-align:middle;}";
     // ==highlight== uses the viewer's marker-pen yellow, not the accent
     css += "mark{background:" +
            colorCss(themeHighlightBackground(t)) +
            ";color:" + (t.highlightText ? colorCss(*t.highlightText) : "inherit") + ";padding:0 2px;}";
+    // The theme's bold and italic colours (#310); a link's words keep its own
+    const auto bold = themeEmphasisColor(t, true, false), italic = themeEmphasisColor(t, false, true),
+               both = themeEmphasisColor(t, true, true);
+    if (bold) css += "strong{color:" + colorCss(*bold) + ";}";
+    if (italic) css += "em{color:" + colorCss(*italic) + ";}";
+    if (both) css += "strong em,em strong{color:" + colorCss(*both) + ";}a strong,a em{color:inherit;}";
+    if (t.selection)
+        css += "::selection{background:" + colorCss(themeSelectionColor(t, D2D1::ColorF(0.2f, 0.4f, 0.9f, 0.35f))) + ";}";
     return css;
 }
 
@@ -1624,6 +1649,50 @@ bool exportHtmlFile(App& app, const std::wstring& path) {
                "initial-scale=1\"/>\n";
     ctx.out += "<title>" + htmlEscape(title) + "</title>\n";
     ctx.out += "<style>" + themeCss(app, bodyFont, monoFont) + "</style>\n";
+    // A CSS theme's own sheet follows, so a browser draws what Tinta does
+    // and what Tinta leaves to it (docs/specs/theming.md)
+    if (std::string sheet = themeSheetCss(app.currentThemeIndex); !sheet.empty()) {
+        ctx.out += "<style>\n" + sheet + "</style>\n";
+    }
+    // and the folder's tinta.css after it, as on screen
+    if (std::string local = page::folderSheetCss(app); !local.empty()) {
+        ctx.out += "<style>\n" + local + "</style>\n";
+    }
+    // Its @font-face files go beside the page, in a folder named for it,
+    // and faces declared after the sheet's own point a browser there
+    if (std::shared_ptr<const css::Sheet> parsed = themeSheet(app.currentThemeIndex)) {
+        const size_t slash = path.find_last_of(L"/\\");
+        const std::wstring dir = slash == std::wstring::npos ? std::wstring(L".") : path.substr(0, slash);
+        std::wstring stem = slash == std::wstring::npos ? path : path.substr(slash + 1);
+        if (const size_t dot = stem.find_last_of(L'.'); dot != std::wstring::npos) stem.resize(dot);
+        const std::wstring folder = stem + L"_fonts";
+        std::string faces;
+        for (const css::FontFace& face : css::fontFaces(*parsed)) {
+            for (const auto& source : face.sources) {
+                if (source.rfind("local:", 0) == 0) continue;
+                const std::wstring from = toWide(source);
+                const size_t cut = from.find_last_of(L"/\\");
+                const std::wstring name = cut == std::wstring::npos ? from : from.substr(cut + 1);
+                CreateDirectoryW((dir + L"\\" + folder).c_str(), nullptr);
+                if (!CopyFileW(from.c_str(), (dir + L"\\" + folder + L"\\" + name).c_str(), FALSE)) continue;
+                std::string family;
+                for (char c : face.family) {
+                    if (c == '"' || c == '\\') family += '\\';
+                    family += c;
+                }
+                faces += "@font-face{font-family:\"" + family + "\";src:url(\"" + toUtf8(folder + L"/" + name) +
+                         "\");font-weight:" + std::to_string(face.weightMin) +
+                         (face.weightMax != face.weightMin ? " " + std::to_string(face.weightMax) : std::string()) +
+                         ";font-style:" +
+                         (face.style == css::FontStyle::Italic    ? "italic"
+                          : face.style == css::FontStyle::Oblique ? "oblique"
+                                                                  : "normal") +
+                         "}\n";
+                break;
+            }
+        }
+        if (!faces.empty()) ctx.out += "<style>\n" + faces + "</style>\n";
+    }
     if (std::any_of(app.root->children.begin(), app.root->children.end(), [](const ElementPtr& e) { return e->type == ElementType::Footnotes; }))
         ctx.out += "<style>.footnote{position:relative;padding-left:2em}.footnote>span{position:absolute;left:0}.footnote>p:first-of-type{margin-top:0}.footnote-backlinks{font-size:.8em}</style>\n";
     ctx.out += "</head>\n<body>\n";

@@ -1,5 +1,9 @@
 #include "frontmatter_ui.h"
+#include "clipboard_keys.h"
 #include "input.h"
+#include "live_editor.h"
+#include "sheet_ui.h"
+#include "touch.h"
 #include "link_target.h"
 #include "network_path.h"
 #include "annotations.h"
@@ -9,8 +13,10 @@
 #include "tabs.h"
 #include "document.h"
 #include "editor.h"
+#include "scholar.h"
 #include "file_utils.h"
 #include "utils.h"
+#include "autoscroll.h"
 #include "search.h"
 #include "search_panel.h"
 #include "d2d_init.h"
@@ -24,11 +30,16 @@
 #include "plantuml_app.h"
 #include "print.h"
 #include "export.h"
+#include "folding.h"
 #include "i18n.h"
 #include "selection.h"
+#include "css.h"
+#include "inspector.h"
+#include "page_style.h"
 
 #include <windowsx.h>
 #include <shellapi.h>
+#include <shlwapi.h>
 #include <commdlg.h>
 #include <cwctype>
 #include <filesystem>
@@ -37,11 +48,24 @@
 #include <algorithm>
 #include <chrono>
 
-// Cached cursor handles - avoid calling LoadCursor() on every WM_MOUSEMOVE
-static HCURSOR cursorArrow = LoadCursor(nullptr, IDC_ARROW);
-static HCURSOR cursorHand  = LoadCursor(nullptr, IDC_HAND);
-static HCURSOR cursorIBeam = LoadCursor(nullptr, IDC_IBEAM);
-static HCURSOR cursorSizeWE = LoadCursor(nullptr, IDC_SIZEWE);
+// Lazily cached cursor handles: constant-initialized (no .CRT$XCU static
+// constructor before WinMain/DPI awareness) and avoids calling LoadCursor()
+// on every WM_MOUSEMOVE.
+struct LazyCursor {
+    LPCWSTR id;
+    mutable HCURSOR handle = nullptr;
+    operator HCURSOR() const {
+        if (!handle) handle = LoadCursorW(nullptr, id);
+        return handle;
+    }
+};
+static const LazyCursor cursorArrow{IDC_ARROW};
+static const LazyCursor cursorHand{IDC_HAND};
+static const LazyCursor cursorIBeam{IDC_IBEAM};
+static const LazyCursor cursorSizeWE{IDC_SIZEWE};
+
+static bool tableCopyButtonAt(const App& app, int mouseX, int mouseY);
+static bool tableFitButtonAt(const App& app, int mouseX, int mouseY);
 
 static const App::TaskRect* taskRectAt(const App& app);
 static void startPageInvoke(App& app, HWND hwnd, int id);
@@ -121,6 +145,12 @@ static void setPrintPreviewCursor(const App& app, float x, float y) {
             return;
         }
     }
+    for (const auto& rect : app.printPreviewOptionBtn) {
+        if (cursorPointInRect(x, y, rect)) {
+            SetCursor(cursorHand);
+            return;
+        }
+    }
     SetCursor(cursorArrow);
 }
 
@@ -191,25 +221,33 @@ static void setFolderBrowserCursor(const App& app, float x, float y) {
     SetCursor(cursorArrow);
 }
 
-static void setSearchCursor(const App& app, float x, float y) {
-    float barWidth = std::min(dpi(app, 500.0f), app.width - dpi(app, 40.0f));
-    float barHeight = dpi(app, 44.0f);
-    float centerWidth = (float)app.width;
-    if (app.editMode) {
-        float paneWidth = editorPaneWidth(app);
-        barWidth = std::min(barWidth, paneWidth - dpi(app, 40.0f));
-        centerWidth = paneWidth;
+// The find bar under the pointer, with the editor's replace row: a hand
+// over its buttons, the beam over what a click there would type into
+// (#119), the arrow over the rest of it. False beside the bar
+static bool searchBarCursor(const App& app, float x, float y) {
+    auto over = [&](const D2D1_RECT_F& r) {
+        return r.right > r.left && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+    };
+    const bool replaceRow = app.editMode && app.searchReplaceMode;
+    if (!over(searchBarDrawRect(app)) && !(replaceRow && over(searchReplaceRowRect(app)))) return false;
+    if (replaceRow) {
+        for (const auto& hit : app.searchReplaceHits) {
+            if (hit.second >= 3 && over(hit.first)) {
+                SetCursor(cursorHand);
+                return true;
+            }
+        }
     }
-    float barX = (centerWidth - barWidth) / 2.0f;
-    float barY = dpi(app, 20.0f) * app.searchAnimation -
-                 barHeight * (1.0f - app.searchAnimation);
-    float textX = barX + dpi(app, 42.0f);
-    float textRight = barX + barWidth - dpi(app, 120.0f);
-    if (x >= textX && x <= textRight && y >= barY && y <= barY + barHeight) {
-        SetCursor(cursorIBeam);
-    } else {
-        SetCursor(cursorArrow);
+    for (int field = 0; field < (replaceRow ? 2 : 1); ++field) {
+        const D2D1_RECT_F& text = app.searchFields[field].textRect;
+        const D2D1_RECT_F& row = app.searchFields[field].hitRect;
+        if (over(D2D1::RectF(text.left, row.top, text.right, row.bottom))) {
+            SetCursor(cursorIBeam);
+            return true;
+        }
     }
+    SetCursor(cursorArrow);
+    return true;
 }
 
 // Drag auto-scroll (#83): while a selection drag sits in the edge band,
@@ -265,6 +303,7 @@ float readingPlace(const App& app) {
 }
 
 void persistLeavingPosition(App& app) {
+    foldsLeave(app);  // its folds stay for the session (#316)
     if (app.currentFile.empty()) return;
     persistReadingPosition(app.currentFile, readingPlace(app), app.zoomFactor);
     app.pendingScrollRestore = -1.0f;  // it belonged to the document left
@@ -305,6 +344,7 @@ bool openDocumentSourceInViewer(App& app, const std::wstring& fullPath,
     {
         Settings stored = loadSettings();
         app.pendingScrollRestore = findReadingPosition(stored, app.currentFile);
+        foldsEnter(app);  // its folds from earlier, or the setting's (#316)
         // Per-document zoom (#zoom-memory): a document remembered at a
         // different zoom reopens there
         float zoom = findReadingZoom(stored, app.currentFile);
@@ -445,8 +485,10 @@ static void commitFolderBrowserPath(App& app) {
             closeFolderBrowserInput(app);
         } else if (openDocumentInViewer(app, path)) {
             // Preview mode: the browser stays open beside the document —
-            // close it by clicking the document, pressing B, or Esc
+            // close it by clicking the document, pressing B, or Esc. A
+            // file that opens in the editor (#322) closes it, as E does
             closeFolderBrowserInput(app);
+            applyOpenMode(app);
         } else {
             app.folderBrowserInputError = true;
         }
@@ -572,7 +614,7 @@ static std::optional<D2D1_COLOR_F>& themeEditorOverride(App& app, int field) {
 static void themeEditorAdoptBase(App& app, int baseIndex) {
     app.themeEditorBase = baseIndex;
     const D2DTheme& bt = themeAt(baseIndex);
-    app.themeEditorTheme = bt;
+    app.themeEditorTheme = themeAsBase(baseIndex);
     app.themeEditorFont = bt.fontFamily;
     app.themeEditorHeadingFont =
         (bt.headingFontFamily && bt.headingFontFamily[0]) ? bt.headingFontFamily : L"";
@@ -601,9 +643,64 @@ static void openThemesIniFile() {
                   nullptr, nullptr, SW_SHOWNORMAL);
 }
 
+// The chosen themes into settings and out of them (settings.h). Here, not
+// in settings.cpp or themes.cpp: some tests link one of those without the other
+void settingsTakeThemes(Settings& settings, const App& app) {
+    settings.themeIndex = app.currentThemeIndex;
+    settings.lightThemeIndex = app.lightThemeIndex;
+    settings.darkThemeIndex = app.darkThemeIndex;
+    settings.themeName = themeNameAt(app.currentThemeIndex);
+    settings.lightThemeName = themeNameAt(app.lightThemeIndex);
+    settings.darkThemeName = themeNameAt(app.darkThemeIndex);
+}
+
+void settingsGiveThemes(const Settings& settings, int& current, int& light, int& dark) {
+    // A theme that is gone gives way to the first of its kind
+    auto place = [](const std::string& name, int index, int otherwise) {
+        const int found = themeIndexNamed(name, index);
+        return found >= 0 && found < themeCount() ? found : otherwise;
+    };
+    current = place(settings.themeName, settings.themeIndex, 0);
+    light = place(settings.lightThemeName, settings.lightThemeIndex, 0);
+    dark = place(settings.darkThemeName, settings.darkThemeIndex, 5);
+}
+
+// A theme change persists immediately: windows spawned afterwards
+// (quick notes, drag-outs) read settings.ini at startup and would
+// otherwise come up in the look from the previous session
+void persistThemeChoice(const App& app) {
+    Settings settings = loadSettings();
+    settingsTakeThemes(settings, app);
+    settings.followSystemTheme = app.followSystemTheme;
+    saveSettings(settings);
+}
+
+// The themes for light and for dark by name, to find again after the list
+// of themes changed (one saved from the editor, one imported)
+struct LightAndDark { std::string light, dark; };
+static LightAndDark lightAndDark(const App& app) {
+    return {themeNameAt(app.lightThemeIndex), themeNameAt(app.darkThemeIndex)};
+}
+static void findLightAndDark(App& app, const LightAndDark& names) {
+    const int light = themeIndexNamed(names.light, app.lightThemeIndex);
+    const int dark = themeIndexNamed(names.dark, app.darkThemeIndex);
+    if (light >= 0 && light < themeCount()) app.lightThemeIndex = light;
+    if (dark >= 0 && dark < themeCount()) app.darkThemeIndex = dark;
+}
+
 // editCurrent seeds the editor with the active theme's name so saving
 // updates that custom theme in place (built-ins save as a copy)
 static void openThemeEditor(App& app, bool editCurrent) {
+    // A CSS theme is its sheet: Edit opens that in the editor, and each
+    // save restyles the window (docs/specs/theming.md)
+    if (const std::wstring sheet = editCurrent ? themeSourcePath(app.currentThemeIndex) : std::wstring();
+        !sheet.empty()) {
+        app.showSettings = false;
+        tabOpenPath(app, app.hwnd, toUtf8(sheet));
+        if (!app.editMode) enterEditMode(app);
+        InvalidateRect(app.hwnd, nullptr, FALSE);
+        return;
+    }
     enumerateSystemFontFamilies(app);
     themeEditorAdoptBase(app, app.currentThemeIndex);
     app.themeEditorName = editCurrent ? app.theme.name : tr(app, "theme.editor.default_name");
@@ -615,6 +712,117 @@ static void openThemeEditor(App& app, bool editCurrent) {
     app.showSettings = false;
     app.showThemeEditor = true;
     InvalidateRect(app.hwnd, nullptr, FALSE);
+}
+
+// Settings > Appearance > Import (docs/css-themes.md): a Typora or Obsidian
+// theme's sheet made a CSS theme of Tinta's own, beside the others, with
+// the font files its @font-face rules load from beside it. What could not
+// come along heads the new sheet, one line each
+int importThemeFrom(App& app, const std::wstring& source) {
+    const size_t slash = source.find_last_of(L"\\/");
+    const std::wstring from = slash == std::wstring::npos ? std::wstring() : source.substr(0, slash);
+    std::wstring stem = slash == std::wstring::npos ? source : source.substr(slash + 1);
+    if (const size_t dot = stem.find_last_of(L'.'); dot != std::wstring::npos) stem.resize(dot);
+    std::string text;
+    const std::wstring dir = tintaConfigDir().empty() ? std::wstring() : tintaConfigDir() + L"\\themes";
+    auto failed = [&] {
+        signalPush(app, SIG_WARN, SIGI_WARNING, tr(app, "toast.theme_import_failed"), source, source);
+        if (app.hwnd) InvalidateRect(app.hwnd, nullptr, FALSE);
+        return -1;
+    };
+    if (dir.empty() || !sheetui::readFileUtf8(source, text)) return failed();
+    // A sheet the theme imports, read from beside the one importing it
+    const css::ImportSource imports = [](std::string_view name, std::string_view importer, std::string& out,
+                                         std::string& file) {
+        std::wstring base = toWide(std::string(importer));
+        const size_t cut = base.find_last_of(L"\\/");
+        const std::wstring path = (cut == std::wstring::npos ? std::wstring() : base.substr(0, cut + 1)) +
+                                  toWide(std::string(name));
+        if (!sheetui::readFileUtf8(path, out)) return false;
+        file = toUtf8(path);
+        return true;
+    };
+    std::vector<css::Diagnostic> notes;
+    const std::string converted = css::importTheme(text, css::Flavor::Detect, notes, toUtf8(source), imports);
+    if (converted.empty()) return failed();
+    std::string head;
+    if (!notes.empty()) {
+        head = "/* Imported by Tinta from " + toUtf8(stem) + ".css. Left out:\n";
+        for (const auto& note : notes) {
+            std::string message = note.message;
+            for (size_t at = message.find("*/"); at != std::string::npos; at = message.find("*/", at)) message.replace(at, 2, "* /");
+            head += " * " + (note.line > 0 ? "line " + std::to_string(note.line) + ": " : std::string()) + message + "\n";
+        }
+        head += " */\n\n";
+    }
+    CreateDirectoryW(dir.c_str(), nullptr);
+    std::wstring name = stem, target = dir + L"\\" + stem + L".css";
+    for (int n = 2; GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES; ++n) {
+        name = stem + L" " + std::to_wstring(n);
+        target = dir + L"\\" + name + L".css";
+    }
+    {
+        std::ofstream out(target, std::ios::binary);
+        out << head << converted;
+        if (!out.good()) return failed();
+    }
+    // Its fonts beside it come along, at the same places under themes
+    {
+        std::vector<css::Diagnostic> ignored;
+        if (auto sheet = css::parse(text, toUtf8(source), css::Origin::Theme, imports, ignored)) {
+            for (const auto& face : css::fontFaces(*sheet)) {
+                for (const auto& file : face.sources) {
+                    if (file.rfind("local:", 0) == 0) continue;
+                    const std::wstring path = toWide(file);
+                    if (from.empty() || _wcsnicmp(path.c_str(), (from + L"\\").c_str(), from.size() + 1) != 0) continue;
+                    const std::wstring copy = dir + path.substr(from.size());
+                    for (size_t at = copy.find_first_of(L"\\/", dir.size() + 1); at != std::wstring::npos;
+                         at = copy.find_first_of(L"\\/", at + 1)) {
+                        CreateDirectoryW(copy.substr(0, at).c_str(), nullptr);
+                    }
+                    CopyFileW(path.c_str(), copy.c_str(), TRUE);
+                }
+            }
+        }
+    }
+    const LightAndDark chosen = lightAndDark(app);
+    loadCustomThemes();
+    findLightAndDark(app, chosen);
+    // The chooser's preview formats grow with the list
+    for (auto& pf : app.themePreviewFormats) {
+        if (pf.name) pf.name->Release();
+        if (pf.preview) pf.preview->Release();
+        if (pf.code) pf.code->Release();
+    }
+    app.themePreviewFormats.clear();
+    int index = -1;
+    for (int i = 0; i < themeCount(); i++) {
+        if (_wcsicmp(themeAt(i).name, name.c_str()) == 0 && themeSourcePath(i) == target) index = i;
+    }
+    if (index < 0) return failed();
+    applyTheme(app, index);
+    persistThemeChoice(app);
+    wchar_t message[200];
+    swprintf_s(message, _countof(message), tr(app, "toast.theme_imported"), name.c_str());
+    std::wstring detail;
+    for (const auto& note : notes) detail += toWide(note.message) + L"\n";
+    signalPush(app, notes.empty() ? SIG_SUCCESS : SIG_INFO, notes.empty() ? SIGI_CHECK : SIGI_INFO, message,
+               notes.empty() ? target : toWide(std::to_string(notes.size())) + L" \x2192 " + target, detail);
+    app.showSettings = false;
+    if (app.hwnd) InvalidateRect(app.hwnd, nullptr, FALSE);
+    return index;
+}
+
+static void importThemeFile(App& app) {
+    wchar_t chosen[MAX_PATH] = L"";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = app.hwnd;
+    ofn.lpstrFilter = L"CSS (*.css)\0*.css\0";
+    ofn.lpstrFile = chosen;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (runOpenFileDialog(ofn)) importThemeFrom(app, chosen);
 }
 
 static void closeThemeEditor(App& app, bool backToSettings) {
@@ -711,9 +919,9 @@ static void settingsAction(App& app, HWND hwnd, int action) {
     if (action != SET_KEYS_DROPDOWN) app.settingsKeysOpen = false;
     switch (action) {
         case SET_CLOSE: closeSettings(app, hwnd); return;
-        case SET_SECTION_GENERAL: app.settingsSection = 0; break;
-        case SET_SECTION_APPEARANCE: app.settingsSection = 1; break;
-        case SET_SECTION_EDITOR: app.settingsSection = 2; app.frontmatterMenu = -1; break;
+        case SET_SECTION_GENERAL: app.settingsSection = 0; app.settingsScroll = 0.0f; break;
+        case SET_SECTION_APPEARANCE: app.settingsSection = 1; app.settingsScroll = 0.0f; break;
+        case SET_SECTION_EDITOR: app.settingsSection = 2; app.settingsScroll = 0.0f; app.frontmatterMenu = -1; break;
         case SET_SECTION_FRONTMATTER: app.settingsSection = 3; break;
         case SET_TOGGLE_FOLDERSEARCH:
             app.folderSearchEnabled = !app.folderSearchEnabled;
@@ -728,6 +936,12 @@ static void settingsAction(App& app, HWND hwnd, int action) {
             // closing required; also keeps older windows' exit saves
             // from clobbering it (they no longer write this flag)
             persistOpenInTabs(app);
+            break;
+        case SET_TOGGLE_REOPENTABS:
+            // Kept now: this window's close and the next launch both read
+            // it from settings.ini (#323)
+            app.reopenTabs = !app.reopenTabs;
+            persistReopenTabs(app);
             break;
         case SET_TOGGLE_NOTIFICATIONS: {
             // Persisted now and left as on disk at exit, like openInTabs:
@@ -749,6 +963,12 @@ static void settingsAction(App& app, HWND hwnd, int action) {
             app.editorAssists = !app.editorAssists;
             persistEditorMode(app);
             break;
+        case SET_TOGGLE_HIGHLIGHT:
+            // The source's lines are laid out again, in colour or plain (#268)
+            app.editorHighlight = !app.editorHighlight;
+            app.clearEditorLineLayoutCache();
+            persistEditorMode(app);
+            break;
         case SET_TOGGLE_WORDCOUNT:
             app.showWordCount = !app.showWordCount;
             app.editorDocCountsStale = true;
@@ -758,10 +978,33 @@ static void settingsAction(App& app, HWND hwnd, int action) {
             app.closeKeepsDrafts = !app.closeKeepsDrafts;
             persistCloseKeepsDrafts(app);
             break;
+        case SET_OPEN_READING:
+        case SET_OPEN_LIVE:
+        case SET_OPEN_SOURCE:
+            // The view Markdown files open in (#322), from the next file
+            // opened on; kept now, for the next window to read
+            app.openMode = action == SET_OPEN_LIVE ? OPEN_LIVE
+                         : action == SET_OPEN_SOURCE ? OPEN_SOURCE : OPEN_READING;
+            persistOpenMode(app);
+            break;
+        case SET_FOLD_OFF:
+        case SET_FOLD_ON:
+        case SET_FOLD_FOLDED:
+            // Folding sections (#316); Folded folds the page being read too
+            app.foldSections = action != SET_FOLD_OFF;
+            app.foldOnOpen = action == SET_FOLD_FOLDED;
+            if (action == SET_FOLD_FOLDED) foldAllSections(app, true);
+            app.layoutDirty = true;
+            break;
         case SET_TOGGLE_HEADRULES:
             app.headingRules = !app.headingRules;
             // Layout shifts (the rule adds height), so a repaint alone
             // is not enough
+            app.layoutDirty = true;
+            break;
+        case SET_TOGGLE_WRAPCODE:
+            // Long lines in code blocks (#324): the blocks change height
+            app.wrapCode = !app.wrapCode;
             app.layoutDirty = true;
             break;
         case SET_LOCATE_PANDOC: {
@@ -827,6 +1070,9 @@ static void settingsAction(App& app, HWND hwnd, int action) {
             break;
         case SET_EDIT_THEME:
             openThemeEditor(app, true);
+            break;
+        case SET_IMPORT_THEME:
+            importThemeFile(app);
             break;
         case SET_TOC_LEFT: app.tocOnLeft = true; break;
         case SET_LANG_DROPDOWN:
@@ -894,8 +1140,14 @@ void handleMouseWheel(App& app, HWND hwnd, WPARAM wParam, LPARAM) {
         return;
     }
 
+    if (app.showThemeChooser) {
+        themeChooserWheel(app, (float)GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA);
+        return;
+    }
+
     if (app.showSettings) {
-        frontmatterScroll(app, (float)GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA);
+        const float notches = (float)GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA;
+        if (!settingsWheel(app, notches)) frontmatterScroll(app, notches);
         return;
     }
 
@@ -905,6 +1157,9 @@ void handleMouseWheel(App& app, HWND hwnd, WPARAM wParam, LPARAM) {
         printPreviewSetPage(app, app.printPreviewPage + (delta < 0 ? 1 : -1));
         return;
     }
+    // A text menu goes with the page it was opened over
+    liveCloseMenu(app);
+    if (sheetActive(app)) sheetCloseTextMenu(app);
     // A turn that only closes a menu does nothing else over the tab strip
     const bool menuWasOpen = app.showContextMenu || app.showTabMenu;
     if (app.showContextMenu) {
@@ -947,10 +1202,16 @@ void handleMouseWheel(App& app, HWND hwnd, WPARAM wParam, LPARAM) {
         return;
     }
 
+    // A sheet: the wheel pans, Ctrl+wheel zooms about the pointer
+    if (sheetActive(app) && !app.showThemeChooser &&
+        sheetMouseWheel(app, hwnd, (float)GET_WHEEL_DELTA_WPARAM(wParam), false, app.mouseX, app.mouseY)) {
+        return;
+    }
+
     // Edit mode: the wheel scrolls the editor from either pane — the preview
     // follows through the scroll-anchor sync, so the panes cannot drift
     // apart and both sides always respond (#77)
-    if (app.editMode && !app.editorReadingPreview) {
+    if (app.editMode && !app.editorReadingPreview && !editorLiveOn(app)) {
         float sepX = app.editorShowPreview
             ? app.width * app.editorSplitRatio
             : static_cast<float>(app.width);
@@ -1023,9 +1284,10 @@ void handleMouseWheel(App& app, HWND hwnd, WPARAM wParam, LPARAM) {
         app.targetScrollX = std::max(0.0f, std::min(app.targetScrollX, maxScrollX));
         app.scrollX = app.targetScrollX;
     } else {
-        // Normal scroll
+        // Normal scroll, as far as the scrollbar goes: Live's page grows
+        // with the block open in it
         app.targetScrollY -= delta * dpi(app, 60.0f);
-        float maxScroll = std::max(0.0f, app.contentHeight - app.height);
+        float maxScroll = std::max(0.0f, (editorLiveOn(app) ? livePageHeight(app) : app.contentHeight) - app.height);
         app.targetScrollY = std::max(0.0f, std::min(app.targetScrollY, maxScroll));
         app.scrollY = app.targetScrollY;
     }
@@ -1035,8 +1297,17 @@ void handleMouseWheel(App& app, HWND hwnd, WPARAM wParam, LPARAM) {
 
 void handleMouseHWheel(App& app, HWND hwnd, WPARAM wParam, LPARAM) {
     tabHoverCardDismiss(app, hwnd);
+    if (sheetActive(app) && !app.showThemeChooser && !app.showHelp && !app.showSettings &&
+        sheetMouseWheel(app, hwnd, (float)GET_WHEEL_DELTA_WPARAM(wParam), true, app.mouseX, app.mouseY)) {
+        return;
+    }
     // Horizontal scroll
     float delta = (float)GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA * dpi(app, 60.0f);
+    // Over the source, its long unwrapped lines pan (#314)
+    if (app.editMode && app.mouseX < editorPaneWidth(app)) {
+        editorScrollHorizontally(app, hwnd, delta);
+        return;
+    }
     app.targetScrollX += delta;
 
     float maxScrollX = std::max(
@@ -1045,6 +1316,71 @@ void handleMouseHWheel(App& app, HWND hwnd, WPARAM wParam, LPARAM) {
     app.scrollX = app.targetScrollX;
 
     InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// The document's scrollbars at a point: the vertical bar's band at the
+// viewport's right edge, which a right-docked TOC pushes left of the
+// window's, and the horizontal bar's along the foot while the content is
+// wider than the viewport
+static void documentScrollbarsAt(const App& app, float x, float y, bool& vertical, bool& horizontal) {
+    const float band = dpi(app, 14.0f);  // hit area
+    const float left = documentViewportX(app);
+    const float width = documentViewportWidth(app);
+    vertical = app.verticalScrollbarVisible && x >= left + width - band && x <= left + width;
+    horizontal = app.contentWidth > width && y >= app.height - band && x >= left && x <= left + width;
+}
+
+// A press on a scrollbar takes its thumb; on the track, off the thumb, the
+// thumb is centred there first
+static void beginDocumentScrollbarDrag(App& app, HWND hwnd, bool vertical) {
+    if (vertical) {
+        app.scrollbarDragging = true;
+        app.scrollbarDragStartY = (float)app.mouseY;
+        app.scrollbarDragStartScroll = app.scrollY;
+        const ScrollbarGeometry bar = documentScrollbarV(app);
+        if (app.mouseY < bar.thumbStart || app.mouseY > bar.thumbStart + bar.thumbLength) {
+            app.scrollY = bar.scrollForThumb((float)app.mouseY - bar.thumbLength / 2);
+            app.targetScrollY = app.scrollY;
+            app.scrollbarDragStartScroll = app.scrollY;
+            if (app.editMode) editorFollowPreview(app);  // as for the drag (#280)
+        }
+    } else {
+        app.hScrollbarDragging = true;
+        app.hScrollbarDragStartX = (float)app.mouseX;
+        app.hScrollbarDragStartScroll = app.scrollX;
+        const ScrollbarGeometry bar = documentScrollbarH(app);
+        if (app.mouseX < bar.thumbStart || app.mouseX > bar.thumbStart + bar.thumbLength) {
+            app.scrollX = bar.scrollForThumb((float)app.mouseX - bar.thumbLength / 2);
+            app.targetScrollX = app.scrollX;
+            app.hScrollbarDragStartScroll = app.scrollX;
+        }
+    }
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+bool documentScrollbarHover(App& app, HWND hwnd, int x, int y) {
+    bool vertical = false, horizontal = false;
+    if ((float)y >= chromeTopHeight(app)) documentScrollbarsAt(app, (float)x, (float)y, vertical, horizontal);
+    if (vertical != app.scrollbarHovered || horizontal != app.hScrollbarHovered) {
+        app.scrollbarHovered = vertical;
+        app.hScrollbarHovered = horizontal;
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+    if (!vertical && !horizontal) return false;
+    SetCursor(cursorArrow);
+    return true;
+}
+
+bool documentScrollbarPress(App& app, HWND hwnd, int x, int y) {
+    bool vertical = false, horizontal = false;
+    if ((float)y >= chromeTopHeight(app)) documentScrollbarsAt(app, (float)x, (float)y, vertical, horizontal);
+    if (!vertical && !horizontal) return false;
+    app.mouseDown = true;
+    app.mouseX = x;
+    app.mouseY = y;
+    SetCapture(hwnd);
+    beginDocumentScrollbarDrag(app, hwnd, vertical);
+    return true;
 }
 
 static bool moveDocumentScrollbarDrag(App& app, HWND hwnd) {
@@ -1132,6 +1468,16 @@ void handleMouseMove(App& app, HWND hwnd, LPARAM lParam) {
     bool mouseMoved = app.mouseX != GET_X_LPARAM(lParam) || app.mouseY != GET_Y_LPARAM(lParam);
     app.mouseX = GET_X_LPARAM(lParam);
     app.mouseY = GET_Y_LPARAM(lParam);
+    // An open text menu lights its rows and has the arrow wherever the pointer goes
+    if (liveMenuMouseMove(app, hwnd, app.mouseX, app.mouseY) ||
+        (sheetActive(app) && sheetTextMenuMouseMove(app, hwnd, app.mouseX, app.mouseY))) {
+        return;
+    }
+    // A press that began on a sheet keeps the pointer, over the strip too
+    if (sheetActive(app) && sheetPressed(app)) {
+        sheetMouseMove(app, hwnd, app.mouseX, app.mouseY);
+        return;
+    }
 
     if (app.showToc || app.showFolderBrowser) {
         TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, hwnd, 0};
@@ -1352,10 +1698,21 @@ void handleMouseMove(App& app, HWND hwnd, LPARAM lParam) {
     if (app.showSearch) {
         // Row hover in the results panel follows the pointer (#246)
         if (app.showSearchPanel && mouseMoved) InvalidateRect(hwnd, nullptr, FALSE);
-        if (!searchPanelSetCursor(app, (float)app.mouseX, (float)app.mouseY)) {
-            setSearchCursor(app, (float)app.mouseX, (float)app.mouseY);
+        // A selection being dragged out on the page goes on wherever the
+        // pointer is: every move ended here, so with the bar open no drag
+        // selected anything, in the editor or the reading view (#319)
+        const bool pageDrag = app.selecting || app.editorSelecting || app.draggingSeparator || liveDragging(app);
+        if (!pageDrag) {
+            if (searchPanelSetCursor(app, (float)app.mouseX, (float)app.mouseY)) return;
+            if (searchBarCursor(app, (float)app.mouseX, (float)app.mouseY)) return;
+            // Beside the bar the editor has its own pointer: the beam over
+            // the text, the rail's names, the seam. The reading view keeps
+            // the arrow while it finds
+            if (!app.editMode) {
+                SetCursor(cursorArrow);
+                return;
+            }
         }
-        return;
     }
 
     if (sidePanelResizeAt(app, static_cast<float>(app.mouseX), static_cast<float>(app.mouseY)) != SidePanel::None) {
@@ -1422,41 +1779,48 @@ void handleMouseMove(App& app, HWND hwnd, LPARAM lParam) {
         return;
     }
 
+    // A sheet: hover, cursor and its menu
+    if (sheetActive(app) && sheetMouseMove(app, hwnd, app.mouseX, app.mouseY)) return;
+
     // Edit mode: handle separator drag, editor selection, cursor shape
     if (app.editMode) {
+        // The rail's export flyout hangs over the page: it lights its rows first
+        if (app.editCtxOpen && editorLiveOn(app) && editCtxMouseMove(app, app.mouseX, app.mouseY)) {
+            SetCursor(cursorArrow);
+            return;
+        }
+        // A pointer gone from the rail to Live's page leaves no name behind
+        if (app.editRailHover && (float)app.mouseX >= editRailWidth(app)) {
+            app.editRailHover = 0;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        // The source's citation list lights the row under the pointer
+        if (editorCompletionMouseMove(app, hwnd, app.mouseX, app.mouseY)) {
+            SetCursor(cursorArrow);
+            return;
+        }
+        if (liveMouseMove(app, hwnd, app.mouseX, app.mouseY)) return;
         handleEditorMouseMove(app, hwnd, app.mouseX, app.mouseY);
+        if (app.editCtxOpen) return;
         // The Read button owns the pointer while it shows (#245)
         if (app.readButtonHover) return;
-        // Replace-bar controls override the pane cursor: hand over the
-        // buttons, text beam over the two input fields (#119 feedback)
-        if (app.showSearch && app.searchReplaceMode &&
-            !app.draggingSeparator && !app.editorSelecting && !app.editorTextDrag.armed) {
-            static HCURSOR replaceIBeam = LoadCursor(nullptr, IDC_IBEAM);
-            for (const auto& hit : app.searchReplaceHits) {
-                if ((float)app.mouseX >= hit.first.left &&
-                    (float)app.mouseX <= hit.first.right &&
-                    (float)app.mouseY >= hit.first.top &&
-                    (float)app.mouseY <= hit.first.bottom) {
-                    SetCursor(hit.second >= 3 ? cursorHand : replaceIBeam);
-                    return;
-                }
-            }
-        }
         // If mouse is in the preview pane and not dragging separator, fall through for link hover etc.
         if ((float)app.mouseX < documentViewportX(app) ||
             app.draggingSeparator || app.editorSelecting || app.editorTextDrag.armed) return;
-        // Quick-note empty state: hover feedback for the Open button
+        // Quick-note empty state: hover feedback for Open and New sheet
         if (quickNoteEmptyStateActive(app) && app.editorShowPreview) {
-            const D2D1_RECT_F& r = app.quickNoteButtonRect;
-            bool over = (float)app.mouseX >= r.left &&
-                        (float)app.mouseX <= r.right &&
-                        (float)app.mouseY >= r.top &&
-                        (float)app.mouseY <= r.bottom;
-            if (over != app.quickNoteButtonHover) {
-                app.quickNoteButtonHover = over;
+            auto inside = [&](const D2D1_RECT_F& r) {
+                return (float)app.mouseX >= r.left && (float)app.mouseX <= r.right &&
+                       (float)app.mouseY >= r.top && (float)app.mouseY <= r.bottom;
+            };
+            bool overOpen = inside(app.quickNoteButtonRect);
+            bool overSheet = inside(app.quickNoteSheetRect);
+            if (overOpen != app.quickNoteButtonHover || overSheet != app.quickNoteSheetHover) {
+                app.quickNoteButtonHover = overOpen;
+                app.quickNoteSheetHover = overSheet;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
-            if (over) {
+            if (overOpen || overSheet) {
                 SetCursor(cursorHand);
                 return;
             }
@@ -1512,31 +1876,11 @@ void handleMouseMove(App& app, HWND hwnd, LPARAM lParam) {
         return;
     }
 
-    // Check vertical scrollbar hover. The bar draws at the viewport's
-    // right edge, which a right-docked TOC pushes left of the window edge.
+    // Check scrollbar hover
     bool wasHovered = app.scrollbarHovered;
-    app.scrollbarHovered = false;
-    if (app.verticalScrollbarVisible) {
-        float sbWidth = dpi(app, 14.0f);  // hit area
-        float sbRight = documentViewportX(app) + documentViewportWidth(app);
-        if (app.mouseX >= sbRight - sbWidth && app.mouseX <= sbRight) {
-            app.scrollbarHovered = true;
-        }
-    }
-
-    // Check horizontal scrollbar hover
     bool wasHHovered = app.hScrollbarHovered;
-    app.hScrollbarHovered = false;
-    float viewportX = documentViewportX(app);
-    float viewportWidth = documentViewportWidth(app);
-    if (app.contentWidth > viewportWidth) {
-        float sbHeight = dpi(app, 14.0f);  // hit area
-        if (app.mouseY >= app.height - sbHeight &&
-            app.mouseX >= viewportX &&
-            app.mouseX <= viewportX + viewportWidth) {
-            app.hScrollbarHovered = true;
-        }
-    }
+    documentScrollbarsAt(app, (float)app.mouseX, (float)app.mouseY,
+                         app.scrollbarHovered, app.hScrollbarHovered);
 
     // Check link hover
     std::string prevHoveredLink = app.hoveredLink;
@@ -1594,6 +1938,10 @@ void handleMouseMove(App& app, HWND hwnd, LPARAM lParam) {
             break;
         }
     }
+
+    // The heading line under the mouse shows its fold arrow (#316)
+    const int prevHoveredFold = app.hoveredFold;
+    app.hoveredFold = foldLineAt(app, docX, docY);
 
     // Table hover (shows the copy-as-TSV button)
     int prevHoveredTable = app.hoveredTable;
@@ -1656,7 +2004,7 @@ void handleMouseMove(App& app, HWND hwnd, LPARAM lParam) {
                 annotationCopyButtonHit(app, (float)app.mouseX,
                                         (float)app.mouseY))) {
         SetCursor(cursorHand);
-    } else if (taskRectAt(app) != nullptr) {
+    } else if (taskRectAt(app) != nullptr || foldArrowAt(app, docX, docY) >= 0) {
         SetCursor(cursorHand);
     } else if (app.hoveredCodeBlock >= 0) {
         // Show hand cursor only when over the copy button area
@@ -1696,6 +2044,7 @@ void handleMouseMove(App& app, HWND hwnd, LPARAM lParam) {
         wasHHovered != app.hScrollbarHovered ||
         prevHoveredLink != app.hoveredLink ||
         prevHoveredCodeBlock != app.hoveredCodeBlock ||
+        prevHoveredFold != app.hoveredFold ||
         prevHoveredTable != app.hoveredTable ||
         prevHoveredAnnotation != app.hoveredAnnotation) {
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -1750,6 +2099,10 @@ static void invokeContextMenuAction(App& app, HWND hwnd, int item) {
         case CTX_SAVE_AS:
             saveFileAs(app, hwnd);
             break;
+        case CTX_END_EDIT:
+            closeEditCtxMenu(app);
+            exitEditMode(app);
+            break;
         case CTX_EXIT:
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
             break;
@@ -1774,6 +2127,9 @@ static void invokeContextMenuAction(App& app, HWND hwnd, int item) {
         case CTX_SEARCH:
             openSearchInput(app);
             break;
+        case CTX_FOLD_ALL:
+            foldAllSections(app, !anySectionFolded(app));
+            break;
         case CTX_TOC:
             closeSearchIfOpen(app);
             ensureLayoutComplete(app);
@@ -1797,6 +2153,9 @@ static void invokeContextMenuAction(App& app, HWND hwnd, int item) {
             break;
         case CTX_COPY_PATH:
             copyFilePath(app, hwnd, app.currentFile);
+            break;
+        case CTX_AS_SHEET:
+            if (contextMenuItemEnabled(app, CTX_AS_SHEET)) sheetui::openDocumentAsSheet(app, hwnd, toWide(app.currentFile));
             break;
         case CTX_REVEAL: {
             std::wstring fullPath = absoluteFilePath(app.currentFile);
@@ -1841,6 +2200,11 @@ void handleContextMenu(App& app, HWND hwnd, LPARAM lParam) {
         ScreenToClient(hwnd, &pt);
     }
 
+    // A sheet has its own menu for its cards, arrows, groups and ground, and
+    // a card being typed in has the text's
+    if (sheetActive(app) && (fromKeyboard || (float)pt.y >= chromeTopHeight(app)) &&
+        sheetContextMenu(app, hwnd, pt.x, pt.y, fromKeyboard)) return;
+
     // A right-click on a tab opens the tab menu (works in edit mode and
     // above panels too — the strip stays interactive there)
     if (!fromKeyboard && !app.showPrintPreview && !app.confirmExitPending &&
@@ -1853,6 +2217,12 @@ void handleContextMenu(App& app, HWND hwnd, LPARAM lParam) {
         return;  // strip right-clicks never reach the document menu
     }
 
+    // Live has its own menu on the page: the formats, the clipboard, what is
+    // under the pointer, Turn into and Insert; the menu key opens it at the caret
+    if (editorLiveOn(app) && !app.confirmExitPending && (fromKeyboard || (float)pt.x >= documentViewportX(app))) {
+        liveContextMenu(app, hwnd, pt.x, pt.y, fromKeyboard);
+        return;
+    }
     // Preserve the selection on an inside right-click (#230); otherwise
     // move the caret so INSERT entries drop their Markdown at that point.
     if (app.editMode && !app.confirmExitPending &&
@@ -1863,10 +2233,14 @@ void handleContextMenu(App& app, HWND hwnd, LPARAM lParam) {
         return;
     }
 
-    // Document menu: viewer mode only, and never on top of a modal
+    // The rendered preview has its own selection/copy menu too. Never
+    // route a source-pane or modal press into the document beneath it.
+    const bool inPreview = app.editMode && editorPreviewVisible(app) &&
+                           pt.x >= documentViewportX(app) && pt.y >= chromeTopHeight(app);
+    // Document menu: viewer or preview, and never on top of a modal
     // overlay. The search bar is fine — it shares the viewport rather
     // than covering it.
-    if (app.editMode || app.showThemeChooser || app.showHelp ||
+    if ((app.editMode && !inPreview) || app.showThemeChooser || app.showHelp ||
         app.showPrintPreview || app.showSettings || app.showThemeEditor) {
         return;
     }
@@ -1934,6 +2308,12 @@ void handleMouseDown(App& app, HWND hwnd, WPARAM, LPARAM lParam) {
         InvalidateRect(hwnd, nullptr, FALSE);
     }
     tabHoverCardDismiss(app, hwnd);
+    // An open text menu (Live's, or a sheet card's) takes the press: a row
+    // runs, and anywhere else puts the menu away
+    if (liveMenuMouseDown(app, hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)) ||
+        (sheetActive(app) && sheetTextMenuMouseDown(app, hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)))) {
+        return;
+    }
     // Settings owns the entire click, including the title strip behind it.
     // Sliders drag from the press; dismissal and other actions use release.
     if (app.showSettings) {
@@ -1991,6 +2371,18 @@ void handleMouseDown(App& app, HWND hwnd, WPARAM, LPARAM lParam) {
         if ((float)my < chromeTopHeight(app) && !app.confirmExitPending) {
             tabStripMouseDown(app, hwnd, mx, my, false);
             app.swallowNextMouseUp = true;
+            return;
+        }
+        // The CSS inspector's card takes a press while it is open, and
+        // Ctrl+Alt+click opens it on what is under the pointer
+        if (inspectorMouseDown(app, hwnd, (float)mx, (float)my)) {
+            app.swallowNextMouseUp = true;
+            return;
+        }
+        if ((GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_MENU) & 0x8000) && !app.showLightbox &&
+            (!app.editMode || app.editorShowPreview) && inspectorOpen(app, (float)mx, (float)my)) {
+            app.swallowNextMouseUp = true;
+            InvalidateRect(hwnd, nullptr, FALSE);
             return;
         }
     }
@@ -2062,6 +2454,16 @@ void handleMouseDown(App& app, HWND hwnd, WPARAM, LPARAM lParam) {
 
     // Help overlay: check scrollbar click
     if (app.showHelp) {
+        const auto panel = helpPanelRect(app);
+        const float x = (float)GET_X_LPARAM(lParam), y = (float)GET_Y_LPARAM(lParam);
+        if (!cursorPointInRect(x, y, panel)) {
+            app.showHelp = false;
+            app.helpAnimation = 0;
+            app.swallowNextMouseUp = true;
+            touchStopFling(app, hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return;
+        }
         float maxScroll = std::max(0.0f, app.helpContentHeight - app.helpVisibleHeight);
         if (maxScroll > 0) {
             int clickX = GET_X_LPARAM(lParam);
@@ -2098,6 +2500,19 @@ void handleMouseDown(App& app, HWND hwnd, WPARAM, LPARAM lParam) {
     // The chooser acts on release; do not place an editor caret under it.
     if (app.showThemeChooser) return;
 
+    // The editor menu can cross the pane boundary. Its action or dismissal
+    // consumes both halves of the click, including over preview content.
+    if (app.editMode && editCtxMouseDown(app, hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) {
+        app.swallowNextMouseUp = true;
+        return;
+    }
+    // So can the source's citation list: a row puts its key in, a press
+    // elsewhere puts the list away and goes on
+    if (app.editMode && editorCompletionMouseDown(app, hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) {
+        app.swallowNextMouseUp = true;
+        return;
+    }
+
     // A side panel list's scrollbar drags like the document's (#287)
     if (panelScrollbarBegin(app, hwnd, static_cast<float>(GET_X_LPARAM(lParam)),
                             static_cast<float>(GET_Y_LPARAM(lParam)))) return;
@@ -2110,6 +2525,9 @@ void handleMouseDown(App& app, HWND hwnd, WPARAM, LPARAM lParam) {
 
     if (sidePanelResizeBegin(app, hwnd, static_cast<float>(GET_X_LPARAM(lParam)),
                             static_cast<float>(GET_Y_LPARAM(lParam)))) return;
+
+    // A sheet takes presses on its canvas
+    if (sheetActive(app) && sheetMouseDown(app, hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return;
 
     // Edit mode: route to editor or preview
     if (app.editMode) {
@@ -2136,6 +2554,10 @@ void handleMouseDown(App& app, HWND hwnd, WPARAM, LPARAM lParam) {
             handleEditorMouseDown(app, hwnd, x, y);
             return;
         }
+        // The rail's export flyout hangs over the page: its rows come first
+        if (app.editCtxOpen && editorLiveOn(app) && editCtxMouseDown(app, hwnd, x, y)) return;
+        // Live: a press on the page puts the caret there
+        if (liveMouseDown(app, hwnd, x, y)) return;
         // Quick-note empty state: the Open button in the preview pane
         if (quickNoteEmptyStateActive(app) && app.editorShowPreview &&
             (float)x >= app.quickNoteButtonRect.left &&
@@ -2146,11 +2568,40 @@ void handleMouseDown(App& app, HWND hwnd, WPARAM, LPARAM lParam) {
             openFileDialog(app, hwnd);
             return;
         }
+        // and New sheet beside it: a Save dialog names the sheet, which
+        // takes this empty tab's place
+        if (quickNoteEmptyStateActive(app) && app.editorShowPreview &&
+            (float)x >= app.quickNoteSheetRect.left &&
+            (float)x <= app.quickNoteSheetRect.right &&
+            (float)y >= app.quickNoteSheetRect.top &&
+            (float)y <= app.quickNoteSheetRect.bottom) {
+            app.swallowNextMouseUp = true;
+            sheetCreateInteractive(app, hwnd);
+            return;
+        }
         // In-place table editing (#148): cells and the + affordances
         // catch preview presses before selection handling
         if (app.editorShowPreview && !app.editorReadingPreview) {
             float docX = (float)x - documentViewportX(app) + app.scrollX;
             float docY = (float)y + app.scrollY;
+            // Table actions sit above cells. Resolve the press itself rather
+            // than relying on a hover frame, including a finger's first tap.
+            const int oldHover = app.hoveredTable;
+            bool tableAction = false;
+            for (int i = 0; i < (int)app.tableRects.size(); ++i) {
+                app.hoveredTable = i;
+                if (tableCopyButtonAt(app, x, y) || tableFitButtonAt(app, x, y)) {
+                    tableAction = true;
+                    break;
+                }
+            }
+            if (tableAction) {
+                tableEditCommit(app);
+                app.mouseX = x;
+                app.mouseY = y;
+                return; // the existing release handler invokes Fit / Copy
+            }
+            app.hoveredTable = oldHover;
             if (tableEditMouseDown(app, hwnd, docX, docY)) {
                 app.swallowNextMouseUp = true;
                 return;
@@ -2227,21 +2678,9 @@ void handleMouseDown(App& app, HWND hwnd, WPARAM, LPARAM lParam) {
             // stale while the mouse is over a panel (its mousemove returns
             // before the hover update), and a stale true here turned panel
             // clicks into scrollbar drags bound to the mouse.
-            float viewportX = documentViewportX(app);
-            float viewportWidth = documentViewportWidth(app);
             bool vClick = false, hClick = false;
-            if (app.verticalScrollbarVisible) {
-                float sbWidth = dpi(app, 14.0f);
-                float sbRight = viewportX + viewportWidth;
-                vClick = (float)app.mouseX >= sbRight - sbWidth &&
-                         (float)app.mouseX <= sbRight;
-            }
-            if (!vClick && app.contentWidth > viewportWidth) {
-                float sbHeight = dpi(app, 14.0f);
-                hClick = (float)app.mouseY >= app.height - sbHeight &&
-                         (float)app.mouseX >= viewportX &&
-                         (float)app.mouseX <= viewportX + viewportWidth;
-            }
+            documentScrollbarsAt(app, (float)app.mouseX, (float)app.mouseY, vClick, hClick);
+            hClick = hClick && !vClick;
             if (!app.showThemeChooser && (vClick || hClick)) {
                 if (app.showFolderBrowser && !app.browserPinned) {
                     app.showFolderBrowser = false;
@@ -2269,37 +2708,12 @@ void handleMouseDown(App& app, HWND hwnd, WPARAM, LPARAM lParam) {
 
     // Check if clicking vertical scrollbar
     if (app.scrollbarHovered && app.verticalScrollbarVisible) {
-        app.scrollbarDragging = true;
-        app.scrollbarDragStartY = (float)app.mouseY;
-        app.scrollbarDragStartScroll = app.scrollY;
-
-        // A click on the track, off the thumb, centres the thumb there
-        const ScrollbarGeometry bar = documentScrollbarV(app);
-        if (app.mouseY < bar.thumbStart || app.mouseY > bar.thumbStart + bar.thumbLength) {
-            app.scrollY = bar.scrollForThumb((float)app.mouseY - bar.thumbLength / 2);
-            app.targetScrollY = app.scrollY;
-            app.scrollbarDragStartScroll = app.scrollY;
-            app.scrollbarDragStartY = (float)app.mouseY;
-            if (app.editMode) editorFollowPreview(app);  // as for the drag (#280)
-        }
-        InvalidateRect(hwnd, nullptr, FALSE);
+        beginDocumentScrollbarDrag(app, hwnd, true);
     }
     // Check if clicking horizontal scrollbar
     else if (app.hScrollbarHovered &&
              app.contentWidth > documentViewportWidth(app)) {
-        app.hScrollbarDragging = true;
-        app.hScrollbarDragStartX = (float)app.mouseX;
-        app.hScrollbarDragStartScroll = app.scrollX;
-
-        // A click on the track, off the thumb, centres the thumb there
-        const ScrollbarGeometry bar = documentScrollbarH(app);
-        if (app.mouseX < bar.thumbStart || app.mouseX > bar.thumbStart + bar.thumbLength) {
-            app.scrollX = bar.scrollForThumb((float)app.mouseX - bar.thumbLength / 2);
-            app.targetScrollX = app.scrollX;
-            app.hScrollbarDragStartScroll = app.scrollX;
-            app.hScrollbarDragStartX = (float)app.mouseX;
-        }
-        InvalidateRect(hwnd, nullptr, FALSE);
+        beginDocumentScrollbarDrag(app, hwnd, false);
     } else {
         // Start page: clicks act on its controls, there is nothing to
         // select underneath. The capture from this press is let go up
@@ -2328,7 +2742,7 @@ void handleMouseDown(App& app, HWND hwnd, WPARAM, LPARAM lParam) {
             std::abs(app.mouseX - app.lastClickX) < 5 &&
             std::abs(app.mouseY - app.lastClickY) < 5);
 
-        if (isRepeatedClick) {
+        if (isRepeatedClick && foldArrowAt(app, docX, docY) < 0) {
             app.clickCount = std::min(app.clickCount + 1, 3);
         } else {
             app.clickCount = 1;
@@ -2387,8 +2801,19 @@ void handleMouseDown(App& app, HWND hwnd, WPARAM, LPARAM lParam) {
 // Resolves an Obsidian [[wiki link]] target against the current file's
 // folder and opens it: the name as written, then with .md / .markdown
 // appended, then a case-insensitive scan of the directory listing.
+static std::wstring wikiLinkPath(const App& app, const std::string& target);
+
 static bool openWikiLink(App& app, const std::string& target) {
     if (app.editMode || app.currentFile.empty()) return false;
+    std::wstring path = wikiLinkPath(app, target);
+    if (path.empty() || !openDocumentInViewer(app, path)) return false;
+    applyOpenMode(app);  // the note opens as files do (#322)
+    return true;
+}
+
+// The note a wiki link names, beside the current file
+static std::wstring wikiLinkPath(const App& app, const std::string& target) {
+    if (app.currentFile.empty()) return {};
     namespace fs = std::filesystem;
     std::error_code ec;
     std::wstring wideTarget = toWide(target);
@@ -2396,31 +2821,24 @@ static bool openWikiLink(App& app, const std::string& target) {
 
     // A wiki link names a note; one that reaches another computer's share
     // is not looked up (network_path.h)
-    auto tryOpen = [&](const fs::path& p) {
+    auto found = [&](const fs::path& p) {
         return qmd::mayOpenFromDocument(p.wstring(), dir.wstring()) &&
-               fs::exists(p, ec) && !fs::is_directory(p, ec) &&
-               openDocumentInViewer(app, p.wstring());
+               fs::exists(p, ec) && !fs::is_directory(p, ec);
     };
-    if (tryOpen(dir / wideTarget)) return true;
-    if (tryOpen(dir / (wideTarget + L".md"))) return true;
-    if (tryOpen(dir / (wideTarget + L".markdown"))) return true;
+    if (found(dir / wideTarget)) return (dir / wideTarget).wstring();
+    if (found(dir / (wideTarget + L".md"))) return (dir / (wideTarget + L".md")).wstring();
+    if (found(dir / (wideTarget + L".markdown"))) return (dir / (wideTarget + L".markdown")).wstring();
 
-    auto lower = [](std::wstring s) {
-        for (auto& c : s) c = (wchar_t)std::towlower(c);
-        return s;
-    };
-    std::wstring want = lower(wideTarget);
+    std::wstring want = toLower(wideTarget);
     for (const auto& entry : fs::directory_iterator(dir, ec)) {
         if (!entry.is_regular_file(ec)) continue;
-        std::wstring stem = lower(entry.path().stem().wstring());
-        std::wstring name = lower(entry.path().filename().wstring());
-        if (stem == want || name == want) {
-            if (openDocumentInViewer(app, entry.path().wstring())) return true;
-        }
+        std::wstring stem = toLower(entry.path().stem().wstring());
+        std::wstring name = toLower(entry.path().filename().wstring());
+        if (stem == want || name == want) return entry.path().wstring();
     }
     // Target doesn't exist: leave the document as-is (a viewer doesn't
     // create notes the way Obsidian would)
-    return false;
+    return {};
 }
 
 // Link jumps remember where they came from so mouse-back (XBUTTON1) can
@@ -2431,6 +2849,145 @@ static void navRecordJump(App& app, const std::string& fromPath,
     app.navBack.push_back({fromPath, fromScroll});
     if (app.navBack.size() > 64) app.navBack.erase(app.navBack.begin());
     app.navForward.clear();
+}
+
+// --- What a document may have the shell open --------------------------------
+
+std::function<void(const std::wstring&)>& shellOpenHook() {
+    static std::function<void(const std::wstring&)> hook;
+    return hook;
+}
+
+LinkOpening pathOpening(const std::wstring& fullPath, const std::wstring& documentFolder) {
+    LinkOpening opening;
+    opening.kind = LinkKind::Path;
+    opening.target = fullPath;
+    opening.remote = !qmd::mayOpenFromDocument(fullPath, documentFolder);
+    // A program, a script, a shortcut: what Windows itself warns about
+    const std::wstring extension = std::filesystem::path(fullPath).extension().wstring();
+    opening.ask = opening.remote || (!extension.empty() && AssocIsDangerous(extension.c_str()));
+    return opening;
+}
+
+LinkOpening linkOpening(const std::string& written, const std::wstring& documentFolder) {
+    size_t from = 0, to = written.size();
+    while (from < to && (unsigned char)written[from] <= ' ') ++from;
+    while (to > from && (unsigned char)written[to - 1] <= ' ') --to;
+    const std::string address = written.substr(from, to - from);
+    LinkOpening opening;
+    if (address.empty()) return opening;
+    // A scheme is two letters or more before a colon; one letter is a drive
+    size_t colon = 0;
+    while (colon < address.size() && (isalnum((unsigned char)address[colon]) || address[colon] == '+' ||
+                                      address[colon] == '.' || address[colon] == '-')) {
+        ++colon;
+    }
+    const char back = (char)92;
+    std::string path;
+    if (colon >= 2 && colon < address.size() && address[colon] == ':' && isalpha((unsigned char)address[0])) {
+        std::string scheme = address.substr(0, colon);
+        for (char& c : scheme) c = (char)tolower((unsigned char)c);
+        if (scheme == "http" || scheme == "https" || scheme == "mailto") {
+            opening.kind = LinkKind::Web;
+            opening.target = toWide(address);
+            return opening;
+        }
+        if (scheme != "file") {
+            // Some program's own address: ms-settings:, vscode://, zotero://
+            // and whatever else is registered. The document picks the
+            // program and what it is told, so the user is shown it first
+            opening.kind = LinkKind::Address;
+            opening.target = toWide(address);
+            opening.ask = true;
+            return opening;
+        }
+        // file:///C:/a%20b is a path here, file://server/share one on a server
+        const std::string rest = address.substr(colon + 1, address.find('#', colon) == std::string::npos
+                                                                 ? std::string::npos
+                                                                 : address.find('#', colon) - colon - 1);
+        size_t slashes = 0;
+        while (slashes < rest.size() && (rest[slashes] == '/' || rest[slashes] == back)) ++slashes;
+        const std::string tail = qmd::decodeLinkComponent(rest.substr(slashes));
+        const bool drive = tail.size() >= 2 && isalpha((unsigned char)tail[0]) && tail[1] == ':';
+        if (drive) path = tail;
+        else if (slashes == 2 || slashes >= 4) path = std::string(2, back) + tail;
+        else path = std::string(1, back) + tail;
+    } else {
+        path = qmd::splitLinkTarget(address).path;
+    }
+    if (path.empty()) return opening;
+    std::filesystem::path target(toWide(path));
+    if (!target.is_absolute()) {
+        // A name alone is a file beside the document. The shell would look
+        // for it in its own folder and along PATH, and find notepad.exe
+        if (documentFolder.empty()) return opening;
+        target = std::filesystem::path(documentFolder) / target;
+    }
+    return pathOpening(target.lexically_normal().wstring(), documentFolder);
+}
+
+static void shellOpen(App& app, HWND hwnd, const std::wstring& what) {
+    if (shellOpenHook()) {
+        shellOpenHook()(what);
+        return;
+    }
+    SHELLEXECUTEINFOW info{};
+    info.cbSize = sizeof(info);
+    info.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+    info.hwnd = hwnd;
+    info.lpVerb = L"open";
+    info.lpFile = what.c_str();
+    info.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&info)) {
+        DWORD error = GetLastError();
+        const char* message = (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+            ? "toast.file_missing" : error == ERROR_NO_ASSOCIATION
+            ? "toast.file_no_app" : "toast.file_open_failed";
+        signalPushKey(app, SIG_ERROR, SIGI_FILE, message, std::filesystem::path(what).filename().wstring(), what);
+    }
+}
+
+// Opens it, or asks first with the target in full
+static void openOrAsk(App& app, HWND hwnd, LinkOpening opening) {
+    if (opening.kind == LinkKind::None) return;
+    if (opening.kind == LinkKind::Path && !opening.remote) {
+        // A file on another server is not looked for before the user agrees:
+        // looking signs in to the server
+        const DWORD attributes = GetFileAttributesW(opening.target.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES) {
+            signalPushKey(app, SIG_ERROR, SIGI_FILE, "toast.file_missing",
+                          std::filesystem::path(opening.target).filename().wstring(), opening.target);
+            return;
+        }
+        if (attributes & FILE_ATTRIBUTE_DIRECTORY) opening.ask = false;  // a folder opens in Explorer
+    }
+    if (opening.ask) {
+        app.createRefPath = toUtf8(opening.target);
+        app.createRefOpens = true;
+        app.createRefPending = true;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
+    shellOpen(app, hwnd, opening.target);
+}
+
+static bool openFileRefTarget(App& app, HWND hwnd, const std::string& url);
+
+void openFileFromDocument(App& app, HWND hwnd, const std::wstring& fullPath, const std::wstring& documentFolder) {
+    openOrAsk(app, hwnd, pathOpening(fullPath, documentFolder));
+}
+
+void openFromDocument(App& app, HWND hwnd, const std::string& address, const std::wstring& documentFolder) {
+    const LinkOpening opening = linkOpening(address, documentFolder);
+    std::error_code ignored;
+    // Markdown on this computer joins the window as a tab, as its links do
+    if (opening.kind == LinkKind::Path && !opening.remote && !sheetActive(app) &&
+        qmd::fileRefIsMarkdown(toUtf8(opening.target)) && std::filesystem::is_regular_file(opening.target, ignored)) {
+        const qmd::LinkTarget written = qmd::splitLinkTarget(address);
+        openFileRefTarget(app, hwnd, qmd::encodeLinkTarget({toUtf8(opening.target), written.fragment, written.hasFragment}));
+        return;
+    }
+    openOrAsk(app, hwnd, opening);
 }
 
 // A ghost reference: text files can be created on the spot; binary
@@ -2444,6 +3001,7 @@ static void offerCreateFileRef(App& app, const std::string& url) {
         return;
     }
     app.createRefPath = std::move(path);
+    app.createRefOpens = false;
     app.createRefPending = true;
 }
 
@@ -2454,22 +3012,8 @@ static bool openFileRefTarget(App& app, HWND hwnd, const std::string& url) {
     const auto target = qmd::splitLinkTarget(url);
     const auto& path = target.path;
     if (!qmd::fileRefIsMarkdown(path)) {
-        const auto wide = toWide(path);
-        SHELLEXECUTEINFOW info{};
-        info.cbSize = sizeof(info);
-        info.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
-        info.hwnd = hwnd;
-        info.lpVerb = L"open";
-        info.lpFile = wide.c_str();
-        info.nShow = SW_SHOWNORMAL;
-        if (!ShellExecuteExW(&info)) {
-            DWORD error = GetLastError();
-            const char* message = (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
-                ? "toast.file_missing" : error == ERROR_NO_ASSOCIATION
-                ? "toast.file_no_app" : "toast.file_open_failed";
-            signalPushKey(app, SIG_ERROR, SIGI_FILE, message,
-                          std::filesystem::path(wide).filename().wstring(), wide);
-        }
+        // Its own application opens it; a program or a script asks first
+        openFileFromDocument(app, hwnd, toWide(path), std::filesystem::path(toWide(app.currentFile)).parent_path().wstring());
         return false;
     }
     const auto fromPath = app.currentFile;
@@ -2524,6 +3068,9 @@ static void startPageInvoke(App& app, HWND hwnd, int id) {
         app.startPageHover = 0;
     } else if (id == 5) {
         app.showHelp = true;
+    } else if (id == 6) {
+        // New sheet: a Save dialog names it; it opens in this tab
+        sheetCreateInteractive(app, hwnd);
     } else if (id >= 10 && id < 20) {
         int index = id - 10;
         if (index < (int)app.startPageRecents.size()) {
@@ -2550,7 +3097,7 @@ static void startPageInvoke(App& app, HWND hwnd, int id) {
                 tabOpenPath(app, hwnd, path);
                 for (int i = 0; i < (int)app.tabs.size(); i++) {
                     if (app.tabs[i].id == shellId) {
-                        tabCloseIndex(app, hwnd, i);
+                        tabCloseIndex(app, hwnd, i, TabClose::Internal);
                         break;
                     }
                 }
@@ -2558,6 +3105,8 @@ static void startPageInvoke(App& app, HWND hwnd, int id) {
         }
     } else if (id >= 20 && id < 23) {
         startPageOpenEmbedded(app, hwnd, id - 20);
+    } else if (id == 23) {
+        sheetOpenTour(app, hwnd);
     }
     InvalidateRect(hwnd, nullptr, FALSE);
 }
@@ -2566,25 +3115,43 @@ static void startPageInvoke(App& app, HWND hwnd, int id) {
 // typing in a fresh tab, 2 = cancel
 static void createRefAction(App& app, HWND hwnd, int action) {
     app.createRefPending = false;
+    if (app.createRefOpens) {
+        // The same dialog asked whether to open a link's target
+        const std::wstring target = toWide(app.createRefPath);
+        app.createRefOpens = false;
+        app.createRefPath.clear();
+        if (action == 1 && !target.empty()) shellOpen(app, hwnd, target);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
     if (action == 1 && !app.createRefPath.empty()) {
         std::filesystem::path target(toWide(app.createRefPath));
         std::error_code ec;
         if (target.has_parent_path()) {
             std::filesystem::create_directories(target.parent_path(), ec);
         }
-        std::ofstream out(target, std::ios::binary);
-        if (out) {
-            out.close();
+        // The link read as missing when its page was laid out, and a path on
+        // another server is never looked for and always reads so. A file
+        // that is there by now is opened as it is: only CREATE_NEW makes a
+        // file without emptying one
+        HANDLE made = CreateFileW(target.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        const bool created = made != INVALID_HANDLE_VALUE;
+        const bool there = created || GetLastError() == ERROR_FILE_EXISTS;
+        if (created) CloseHandle(made);
+        if (there) {
             // The layout cached this path as missing; the ghost turns live
             app.fileRefCache.erase(app.createRefPath);
-            // A markdown target opens in a tab ready to type; other text
-            // files hand off to their registered application (#162)
-            if (openFileRefTarget(app, hwnd, qmd::encodeLinkTarget({app.createRefPath, {}, false}))) {
+            // A markdown target opens in a tab, a new one ready to type;
+            // other text files hand off to their registered application (#162)
+            // (the opening may ask in this dialog: its path is no longer this one's)
+            const std::string file = app.createRefPath;
+            app.createRefPath.clear();
+            if (openFileRefTarget(app, hwnd, qmd::encodeLinkTarget({file, {}, false})) && created) {
                 enterEditMode(app);
             }
         }
     }
-    app.createRefPath.clear();
+    if (!app.createRefPending) app.createRefPath.clear();
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
@@ -2852,6 +3419,9 @@ void handleMouseUp(App& app, HWND hwnd, WPARAM, LPARAM lParam) {
         frontmatterMouseUp(app, (float)GET_X_LPARAM(lParam), (float)GET_Y_LPARAM(lParam));
         return;
     }
+    // The release of a press the sheet took, before anything lets go of the
+    // mouse: a lost capture puts a moved card back and drops a new arrow
+    if (sheetActive(app) && !app.createRefPending && sheetMouseUp(app, hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return;
     // A tab drag ends on release (its press already consumed the click)
     // A dragged editor selection lands, or a click on it places the caret,
     // while the press still holds the mouse: losing it cancels the drag
@@ -2860,6 +3430,8 @@ void handleMouseUp(App& app, HWND hwnd, WPARAM, LPARAM lParam) {
         handleEditorMouseUp(app, hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
         return;
     }
+    // A selection dragged on the Live page lands
+    if (liveMouseUp(app, hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return;
     if (app.tabDragIndex >= 0) {
         tabDragEnd(app, hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
     }
@@ -2990,9 +3562,15 @@ void handleMouseUp(App& app, HWND hwnd, WPARAM, LPARAM lParam) {
                 std::wstring name = app.themeEditorName.empty()
                     ? tr(app, "theme.editor.default_name") : app.themeEditorName;
                 // The heading and code faces start from the base theme's,
-                // so deriving from Abyss keeps its pinned heading face
+                // so deriving from Abyss keeps its pinned heading face. A
+                // hand edit made since the themes loaded is read first, so
+                // the rewrite keeps it (#310)
+                const LightAndDark chosen = lightAndDark(app);
+                if (customThemesChangedOnDisk()) loadCustomThemes();
                 int idx = saveCustomTheme(app.themeEditorTheme, name, app.themeEditorFont,
                     app.themeEditorCodeFont, app.themeEditorHeadingFont);
+                // A new section stands before the CSS themes, which move one place on
+                findLightAndDark(app, chosen);
                 if (idx >= 0) {
                     // Preview format cache must grow for the chooser
                     for (auto& pf : app.themePreviewFormats) {
@@ -3067,6 +3645,13 @@ void handleMouseUp(App& app, HWND hwnd, WPARAM, LPARAM lParam) {
         for (int i = 0; i < PRINT_MARGIN_COUNT; i++) {
             if (hit(app.printPreviewMarginBtn[i])) {
                 printPreviewSetMargin(app, PRINT_MARGINS_MM[i]);
+                return;
+            }
+        }
+        // Two columns, page numbers, running heads (paper export)
+        for (int i = 0; i < PRINT_OPTION_COUNT; i++) {
+            if (hit(app.printPreviewOptionBtn[i])) {
+                printPreviewToggle(app, i);
                 return;
             }
         }
@@ -3151,7 +3736,7 @@ void handleMouseUp(App& app, HWND hwnd, WPARAM, LPARAM lParam) {
 
     // Edit mode: route to editor
     if (app.editMode && (app.draggingSeparator || app.editorSelecting ||
-                         app.editorScrollbarDragging)) {
+                         app.editorScrollbarDragging || app.editorScrollbarHDragging)) {
         int x = GET_X_LPARAM(lParam);
         int y = GET_Y_LPARAM(lParam);
         handleEditorMouseUp(app, hwnd, x, y);
@@ -3189,7 +3774,7 @@ void handleMouseUp(App& app, HWND hwnd, WPARAM, LPARAM lParam) {
                     InvalidateRect(hwnd, nullptr, FALSE);
                     return;
                 }
-                scrollToHeadingY(app, app.headings[hit].y);
+                scrollToHeadingY(app, headingTargetY(app, (size_t)hit));
                 // The clicked heading is the active one even when the
                 // scroll cannot physically reach it (short documents);
                 // the next real scroll hands back to the spy
@@ -3351,8 +3936,8 @@ void handleMouseUp(App& app, HWND hwnd, WPARAM, LPARAM lParam) {
                     if (app.tabNewTabIntent || ctrlHeld) {
                         app.tabNewTabIntent = false;
                         tabOpenPath(app, hwnd, toUtf8(fullPath), true);
-                    } else {
-                        openDocumentInViewer(app, fullPath);
+                    } else if (openDocumentInViewer(app, fullPath)) {
+                        applyOpenMode(app);  // in the editor, if files open there (#322)
                     }
                 }
             }
@@ -3473,6 +4058,10 @@ void handleMouseUp(App& app, HWND hwnd, WPARAM, LPARAM lParam) {
             if ((dx > 5 || dy > 5 || app.selShiftExtend) &&
                 app.selFocus != app.selAnchor) {
                 app.hasSelection = true;
+            } else if (int fold = foldArrowAt(app, docX, docY); fold >= 0) {
+                // The arrow beside a heading folds or opens its section (#316)
+                foldArrowClick(app, fold);
+                app.hasSelection = false;
             } else if (const App::TaskRect* task = taskRectAt(app)) {
                 // Click on a task checkbox: flip the mark in the file
                 toggleTaskOnDisk(app, hwnd, task->markOffset, task->checked);
@@ -3541,6 +4130,51 @@ void handleMouseUp(App& app, HWND hwnd, WPARAM, LPARAM lParam) {
     if (GetCapture() == hwnd) ReleaseCapture();
 }
 
+void followDocumentLink(App& app, HWND hwnd, const std::string& url) {
+    if (url.empty()) return;
+    // The page's tinta.css chip turns the folder sheet off for this document, or on
+    if (url == "tinta:folder-sheet") {
+        page::setFolderSheetOff(app, !page::folderSheetOff(app));
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
+    if (url.rfind("wiki:", 0) == 0) {
+        if (!app.editMode) {
+            std::string fromPath = app.currentFile;
+            float fromScroll = app.scrollY;
+            if (openWikiLink(app, url.substr(5))) navRecordJump(app, fromPath, fromScroll);
+            return;
+        }
+        // From the editor the note joins as a tab
+        std::wstring path = wikiLinkPath(app, url.substr(5));
+        if (!path.empty()) openFileRefTarget(app, hwnd, toUtf8(path));
+        return;
+    }
+    if (url.rfind("fileref-ok:", 0) == 0) {
+        openFileRefTarget(app, hwnd, url.substr(11));
+        return;
+    }
+    if (url.rfind("fileref-missing:", 0) == 0) {
+        offerCreateFileRef(app, url.substr(16));
+        return;
+    }
+    // A note beside the document, written as a relative link
+    if (url.find("://") == std::string::npos && url[0] != '#' && url.rfind("mailto:", 0) != 0 && !app.currentFile.empty()) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path folder = fs::path(toWide(app.currentFile)).parent_path();
+        fs::path target = folder / toWide(qmd::decodeLinkComponent(qmd::splitLinkTarget(url).path));
+        // (a file on another server is not looked for here: the click's own
+        // route asks before it does)
+        if (qmd::mayOpenFromDocument(target.wstring(), folder.wstring()) && fs::exists(target, ec) && !fs::is_directory(target, ec)) {
+            openFileRefTarget(app, hwnd, toUtf8(target.wstring()));
+            return;
+        }
+    }
+    app.hoveredLink = url;
+    handleLinkClick(app);
+}
+
 // Zen mode: borderless fullscreen + centered reading column (F11)
 static void toggleZenMode(App& app, HWND hwnd) {
     app.zenMode = !app.zenMode;
@@ -3567,8 +4201,16 @@ static void toggleZenMode(App& app, HWND hwnd) {
 bool handleKeyDown(App& app, HWND hwnd, WPARAM wParam) {
     // Typing, scrolling and clicking all put the tab hover card away
     tabHoverCardDismiss(app, hwnd);
+    // A key ends middle-click autoscroll (#331) and then does what it
+    // does; Esc only ends it. Shift, Ctrl and Alt by themselves are no key
+    if (autoScrollActive(app) && wParam != VK_SHIFT && wParam != VK_CONTROL && wParam != VK_MENU) {
+        autoScrollStop(app, hwnd);
+        if (wParam == VK_ESCAPE) return true;
+    }
     // Ctrl+Alt+Up/Down add editor carets (#251) before the AltGr guard
     if (editorAltArrowKey(app, hwnd, wParam)) return true;
+    // Esc puts the CSS inspector's card away
+    if (inspectorKeyDown(app, hwnd, wParam)) return true;
     if (!shortcutModifiersAllowed(static_cast<unsigned>(wParam))) return false;
     if (app.appMenuPressed) {
         if (wParam == VK_ESCAPE) cancelAppMenuPress(app, hwnd);
@@ -3600,7 +4242,7 @@ bool handleKeyDown(App& app, HWND hwnd, WPARAM wParam) {
         !(GetKeyState(VK_MENU) & 0x8000) && !app.showLightbox && !app.showSettings &&
         !app.showHelp && !app.showPrintPreview && !app.showThemeEditor &&
         !app.showShortcutEditor && !app.annotEditorOpen && !app.confirmExitPending &&
-        !app.createRefPending && !startPageActive(app)) {
+        !app.createRefPending && !startPageActive(app) && !sheetActive(app)) {
         gotoLineOpenPrompt(app);
         InvalidateRect(hwnd, nullptr, FALSE);
         return true;
@@ -3684,6 +4326,19 @@ bool handleKeyDown(App& app, HWND hwnd, WPARAM wParam) {
         }
         InvalidateRect(hwnd, nullptr, FALSE);
         return false;
+    }
+    // An open text menu (Live's, or a sheet card's) takes every key
+    if (!app.confirmExitPending &&
+        (liveMenuKey(app, hwnd, wParam) || (sheetActive(app) && sheetTextMenuKey(app, hwnd, wParam)))) {
+        return true;
+    }
+    // The menu key and Shift+F10 open Live's menu under the caret (the menu
+    // key's release, which would ask for it again, is the window's to drop)
+    if ((wParam == VK_APPS || (wParam == VK_F10 && (GetKeyState(VK_SHIFT) & 0x8000))) && editorLiveOn(app) &&
+        !app.confirmExitPending && !app.showSettings && !app.showHelp && !app.showThemeChooser && !app.showThemeEditor &&
+        !app.showShortcutEditor) {
+        liveContextMenu(app, hwnd, 0, 0, true);
+        return true;
     }
     // Shortcut editor: an armed row captures the next key; Esc cancels
     // the capture, then closes back to settings
@@ -3780,6 +4435,12 @@ bool handleKeyDown(App& app, HWND hwnd, WPARAM wParam) {
             tabCycle(app, hwnd, shift ? -1 : 1);
             return false;
         }
+        // Ctrl+PgDn and Ctrl+PgUp: the next and the previous tab, as in a
+        // browser (#334). With one tab the keys are left as they were
+        if ((wParam == VK_NEXT || wParam == VK_PRIOR) && !shift && app.tabs.size() > 1) {
+            tabCycle(app, hwnd, wParam == VK_NEXT ? 1 : -1);
+            return true;
+        }
         if (wParam == 'W' && !app.editMode) {
             // In edit mode Ctrl+W keeps its documented word-wrap toggle
             tabCloseIndex(app, hwnd, app.activeTab);
@@ -3795,7 +4456,12 @@ bool handleKeyDown(App& app, HWND hwnd, WPARAM wParam) {
             // New tab = the start page (browser-style new-tab page); its
             // Open/Browse/recents land in this tab. The old open-into-a-
             // new-tab browser flow lives on as Ctrl+click in the browser.
-            tabOpenStartPage(app, hwnd);
+            // With Shift, the tab closed last comes back
+            if (shift) {
+                tabReopenClosed(app, hwnd);
+            } else {
+                tabOpenStartPage(app, hwnd);
+            }
             return false;
         }
         if (wParam >= '1' && wParam <= '9' && app.tabs.size() > 1) {
@@ -3822,6 +4488,15 @@ bool handleKeyDown(App& app, HWND hwnd, WPARAM wParam) {
         return false;
     }
 
+    // A sheet's keys: its text box, the arrow-key walk, the mind-map keys
+    // and its commands; what it leaves goes on to the window's keys
+    if (sheetActive(app) && !app.confirmExitPending &&
+        !(app.showFolderBrowser && (app.folderBrowserEditingPath || app.folderBrowserNaming != 0))) {
+        bool handled = false;
+        bool consumed = sheetKeyDown(app, hwnd, wParam, handled);
+        if (handled) return consumed;
+    }
+
     // Function-key Help remains available while editing. Printable custom
     // bindings stay with the text editor, as do Tab and Space.
     if (app.editMode && !app.confirmExitPending && !ctrl &&
@@ -3840,6 +4515,14 @@ bool handleKeyDown(App& app, HWND hwnd, WPARAM wParam) {
     if (ctrl && shiftDown && wParam == 'F' && !app.editMode &&
         !app.confirmExitPending) {
         openSearchPanel(app);
+        return true;
+    }
+    // F3 and Shift+F3: the next and the previous match (#335), from the
+    // bar or from the text beside it. With the bar closed F3 opens it on
+    // the word searched last. A command bound to F3 keeps the key
+    if (wParam == VK_F3 && !ctrl && !app.confirmExitPending &&
+        translateActionKey(app.keymap, VK_F3, false) == VK_F3) {
+        searchInputRepeat(app, hwnd, shiftDown);
         return true;
     }
     // Focus transitions precede cell keyboard capture, including Ctrl+H (#223).
@@ -3862,7 +4545,7 @@ bool handleKeyDown(App& app, HWND hwnd, WPARAM wParam) {
     if (app.editMode) {
         // An open table cell editor owns the keyboard (#148)
         if (tableEditKeyDown(app, hwnd, wParam)) return false;
-        if (ctrl && wParam == 'C' && app.hasSelection &&
+        if (ctrl && (wParam == 'C' || wParam == VK_INSERT) && app.hasSelection &&
             app.selAnchor != app.selFocus) {
             bool held = false;
             if (!copySelectionRange(app, hwnd,
@@ -3876,18 +4559,31 @@ bool handleKeyDown(App& app, HWND hwnd, WPARAM wParam) {
             InvalidateRect(hwnd, nullptr, FALSE);
             return false;
         }
+        // Live: the page takes the keys it types with (live_editor.h)
+        if (editorLiveOn(app)) {
+            bool consumed = false;
+            if (liveKeyDown(app, hwnd, wParam, consumed)) return consumed;
+        }
+        // The source's citation list takes its keys first: Enter puts a
+        // key in, and no new line follows
+        if (!app.confirmExitPending && editorCompletionKeyDown(app, hwnd, wParam)) return true;
         const bool wasReading=app.editorReadingPreview;
+        // A key the unsaved-changes dialog takes types nothing after it:
+        // Keep mine leaves the editor open under it (#311)
+        const bool asking = app.confirmExitPending;
         handleEditorKeyDown(app, hwnd, wParam);
+        editorCompletionFollow(app, false);
         // Save As runs a modal loop: Ctrl may already be released when it
         // returns. Do not translate its original S into newly typed text (#206).
-        return (ctrl && wParam == 'S') || (wasReading && !app.editorReadingPreview);
+        return asking || (ctrl && wParam == 'S') || (wasReading && !app.editorReadingPreview);
     }
 
     // Folder browser path/name input captures the keyboard while active
     // (printable characters arrive separately via WM_CHAR)
     if (app.showFolderBrowser &&
         (app.folderBrowserEditingPath || app.folderBrowserNaming != 0)) {
-        if (ctrl && wParam == 'V') {
+        if ((ctrl && wParam == 'V') ||
+            clipboardKeyLetter(static_cast<unsigned>(wParam), ctrl, (GetKeyState(VK_SHIFT) & 0x8000) != 0) == 'V') {
             std::wstring pasted = clipboardLine(hwnd);
             if (!pasted.empty()) {
                 if (app.folderBrowserInputSelectAll) {
@@ -3927,6 +4623,14 @@ bool handleKeyDown(App& app, HWND hwnd, WPARAM wParam) {
 
     if (ctrl) {
         switch (wParam) {
+            case 'E':
+                // Ctrl+E edits, as E does; in Live the same key reads (#308)
+                if (!app.showSearch && (!app.showFolderBrowser || app.browserPinned) &&
+                    (!app.showToc || app.tocPinned)) {
+                    enterEditMode(app);
+                    return true;
+                }
+                break;
             case 'P':
                 // Print preview (edit mode handles its own Ctrl+P in the
                 // editor path)
@@ -3976,6 +4680,7 @@ bool handleKeyDown(App& app, HWND hwnd, WPARAM wParam) {
                 }
                 break;
             }
+            case VK_INSERT:  // Ctrl+Insert copies as Ctrl+C does (#320)
             case 'C': {
                 // Copy - copy selected text or all text if select all was used
                 bool copied = false, held = false;
@@ -4028,7 +4733,7 @@ bool handleKeyDown(App& app, HWND hwnd, WPARAM wParam) {
                         toLower(heading.text).find(needle) !=
                             std::wstring::npos) {
                         ensureLayoutComplete(app);
-                        scrollToHeadingY(app, heading.y);
+                        scrollToHeadingY(app, headingTargetY(app, i));
                         app.tocSpyOverride = (int)i;
                         app.tocSpyOverrideScroll = app.targetScrollY;
                         app.showToc = false;
@@ -4058,6 +4763,12 @@ bool handleKeyDown(App& app, HWND hwnd, WPARAM wParam) {
             if (!ctrl && keyBindingMatches(app.keymap[KA_NEWFILE], (unsigned)wParam, false)) {
                 startPageInvoke(app, hwnd, 2);
                 return false;
+            }
+            // S makes a sheet, as New sheet's chip says; the key is spent,
+            // so no S reaches the sheet that opens
+            if (!ctrl && wParam == 'S') {
+                startPageInvoke(app, hwnd, 6);
+                return true;
             }
             if (!ctrl && wParam >= '1' && wParam <= '5' &&
                 (int)(wParam - '1') < (int)app.startPageRecents.size()) {
@@ -4293,6 +5004,12 @@ void handleCharInput(App& app, HWND hwnd, WPARAM wParam) {
         return;
     }
 
+    // A sheet's text box types what the keys did not take
+    if (sheetActive(app) && !app.showSettings && !app.showThemeEditor && !app.showHelp &&
+        sheetCharInput(app, hwnd, (wchar_t)wParam)) {
+        return;
+    }
+
     // Annotation note editor takes all typing (#126)
     if (app.annotEditorOpen && !app.editMode) {
         annotationEditorChar(app, wParam);
@@ -4362,7 +5079,13 @@ void handleCharInput(App& app, HWND hwnd, WPARAM wParam) {
             return;
         }
         if (tableEditChar(app, (wchar_t)wParam)) return;
+        if (editorLiveOn(app) && !app.confirmExitPending && !(app.showSearch && app.searchActive)) {
+            // Enter, Tab and Backspace were keys; Ctrl and a letter type nothing
+            if (wParam >= 0x20 && wParam != 0x7F) liveCharInput(app, hwnd, (wchar_t)wParam);
+            return;
+        }
         handleEditorCharInput(app, hwnd, wParam);
+        editorCompletionFollow(app, true);  // a key typed after an @ opens the citation list
         return;
     }
 
@@ -4440,6 +5163,20 @@ void handleDropFiles(App& app, HWND hwnd, WPARAM wParam) {
     // drop on a single-document window is where the tab strip first appears
     HDROP hDrop = (HDROP)wParam;
     UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+    // Onto a sheet, files become cards where they land
+    if (sheetActive(app)) {
+        POINT at{};
+        DragQueryPoint(hDrop, &at);
+        std::vector<std::wstring> files;
+        for (UINT i = 0; i < count && i < 200; i++) {
+            wchar_t path[MAX_PATH * 4];
+            if (DragQueryFileW(hDrop, i, path, (UINT)std::size(path))) files.push_back(path);
+        }
+        if ((float)at.y >= chromeTopHeight(app) && sheetDropFiles(app, hwnd, files, at.x, at.y)) {
+            DragFinish(hDrop);
+            return;
+        }
+    }
     bool activated = false;
     for (UINT i = 0; i < count; i++) {
         wchar_t wpath[MAX_PATH];
@@ -4526,7 +5263,108 @@ void handleLinkPeekTimer(App& app, HWND hwnd) {
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
+void reportThemeProblems(App& app) {
+    // Once per set of problems: the file timer reads the sheet again only
+    // when it changes, and a fixed sheet clears the record
+    const std::vector<std::wstring> problems = themeProblems(app.currentThemeIndex);
+    std::wstring all;
+    for (const auto& problem : problems) all += problem + L"\n";
+    if (all == app.themeProblemsShown) return;
+    app.themeProblemsShown = all;
+    if (problems.empty()) return;
+    wchar_t text[160];
+    swprintf_s(text, _countof(text), tr(app, "toast.theme_problems"), (int)problems.size());
+    signalPush(app, SIG_WARN, SIGI_WARNING, text, problems.front(), all);
+}
+
+// The active document's bibliography or style file changed since it was
+// last looked at (docs/specs/scholar.md)
+static bool scholarFilesChanged(App& app) {
+    if (app.currentFile.empty() || !app.root) return false;
+    const std::wstring path = toWide(app.currentFile);
+    const size_t slash = path.find_last_of(L"\\/");
+    const std::wstring folder = slash == std::wstring::npos ? std::wstring() : path.substr(0, slash);
+    bool changed = false;
+    for (const auto& file : scholar::followedFiles(app.root, folder)) {
+        WIN32_FILE_ATTRIBUTE_DATA data{};
+        if (!GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &data)) continue;
+        auto seen = app.scholarFileTimes.emplace(file, data.ftLastWriteTime);
+        if (!seen.second && CompareFileTime(&seen.first->second, &data.ftLastWriteTime) != 0) {
+            seen.first->second = data.ftLastWriteTime;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+void reloadThemesIniIfChanged(App& app, HWND hwnd) {
+    // The theme editor holds a theme of its own; its save reads the file first
+    if (app.showThemeEditor || !customThemesChangedOnDisk()) return;
+    // Names before the reload: the themes they point into are replaced
+    auto nameOf = [](int index) {
+        return index >= THEME_COUNT && index < themeCount() ? std::wstring(themeAt(index).name) : std::wstring();
+    };
+    const std::wstring current = nameOf(app.currentThemeIndex), light = nameOf(app.lightThemeIndex),
+                       dark = nameOf(app.darkThemeIndex);
+    loadCustomThemes();
+    // A user theme by its name again, wherever it moved; one gone from the
+    // file gives way to Paper
+    auto indexOf = [](const std::wstring& name, int index) {
+        if (name.empty()) return index;
+        for (int i = THEME_COUNT; i < themeCount(); ++i) {
+            if (_wcsicmp(themeAt(i).name, name.c_str()) == 0) return i;
+        }
+        return 0;
+    };
+    const int index = indexOf(current, app.currentThemeIndex);
+    const int lightIndex = indexOf(light, app.lightThemeIndex), darkIndex = indexOf(dark, app.darkThemeIndex);
+    // The chooser's previews follow the themes there are now
+    for (auto& pf : app.themePreviewFormats) {
+        if (pf.name) { pf.name->Release(); pf.name = nullptr; }
+        if (pf.preview) { pf.preview->Release(); pf.preview = nullptr; }
+        if (pf.code) { pf.code->Release(); pf.code = nullptr; }
+    }
+    app.themePreviewFormats.clear();
+    const bool moved = index != app.currentThemeIndex || lightIndex != app.lightThemeIndex ||
+                       darkIndex != app.darkThemeIndex;
+    app.lightThemeIndex = lightIndex;
+    app.darkThemeIndex = darkIndex;
+    if (!current.empty()) applyTheme(app, index);  // its colours and faces as now written
+    if (moved) persistThemeChoice(app);
+    app.layoutDirty = true;
+    if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+}
+
 void handleFileWatchTimer(App& app, HWND hwnd) {
+    reloadThemesIniIfChanged(app, hwnd);
+    // A library saved by Zotero's auto-export, or an edited style, formats
+    // the citations again: the editor parses its buffer anew, the reader
+    // reads the document again below, keeping its place
+    if (scholarFilesChanged(app)) {
+        if (app.editMode) editorReparse(app);
+        else app.lastFileWriteTime = {};
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+    // A folder's tinta.css restyles its documents when it is saved
+    if (!app.folderSheetPath.empty()) {
+        WIN32_FILE_ATTRIBUTE_DATA data{};
+        if (GetFileAttributesExW(app.folderSheetPath.c_str(), GetFileExInfoStandard, &data) &&
+            CompareFileTime(&data.ftLastWriteTime, &app.folderSheetTime) != 0) {
+            if (app.folderSheetTime.dwLowDateTime || app.folderSheetTime.dwHighDateTime) {
+                app.layoutDirty = true;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            app.folderSheetTime = data.ftLastWriteTime;
+        }
+    }
+    // A CSS theme follows its file as documents do (docs/specs/theming.md)
+    if (themeReloadIfChanged(app.currentThemeIndex)) {
+        applyTheme(app, app.currentThemeIndex);
+        reportThemeProblems(app);
+    } else if (app.themeProblemsIndex != app.currentThemeIndex) {
+        app.themeProblemsIndex = app.currentThemeIndex;
+        reportThemeProblems(app);
+    }
     // Refresh the deleted-on-disk flags driving the red-grey tab dots
     // (runs even when the active document is untitled or being edited)
     bool missingChanged = false;
@@ -4544,13 +5382,13 @@ void handleFileWatchTimer(App& app, HWND hwnd) {
     if (missingChanged) InvalidateRect(hwnd, nullptr, FALSE);
 
     // External edits to a file that has unsaved changes in some tab surface
-    // immediately: jump to that tab and raise the unsaved-changes dialog
-    // (Save and exit = your version wins, Discard = the disk version loads)
+    // immediately: jump to that tab and ask, Reload (the disk version, one
+    // Ctrl+Z from yours) or Keep mine (#311)
     if (!app.confirmExitPending) {
         for (size_t i = 0; i < app.tabs.size(); i++) {
             bool isActive = (int)i == app.activeTab;
             bool dirty = isActive
-                             ? (app.editMode && app.editorDirty)
+                             ? app.unsavedNow()
                              : (app.tabs[i].editMode && app.tabs[i].editorDirty);
             const std::string& path =
                 isActive ? app.currentFile : app.tabs[i].path;
@@ -4567,11 +5405,14 @@ void handleFileWatchTimer(App& app, HWND hwnd) {
                 isActive ? app.lastFileWriteTime : app.tabs[i].lastWrite;
             if (CompareFileTime(&current, &stored) != 0) {
                 stored = current;  // one prompt per external change
+                // The prompt asks over the document, not over a print preview of it
+                if (app.showPrintPreview) closePrintPreview(app, hwnd);
                 if (!isActive) {
                     tabActivate(app, hwnd, (int)i);
                     app.lastFileWriteTime = current;
                 }
                 app.confirmExitPending = true;
+                app.confirmExitExternal = true;
                 app.confirmExitOpenedAt = std::chrono::steady_clock::now();
                 InvalidateRect(hwnd, nullptr, FALSE);
                 break;
@@ -4579,7 +5420,8 @@ void handleFileWatchTimer(App& app, HWND hwnd) {
         }
     }
 
-    if (app.currentFile.empty() || !app.fileWatchEnabled || app.editMode) return;
+    if (app.currentFile.empty() || !app.fileWatchEnabled) return;
+    if (app.editMode && (app.editorDirty || app.confirmExitPending)) return;
 
     std::wstring widePath = toWide(app.currentFile);
     HANDLE h = CreateFileW(widePath.c_str(), GENERIC_READ,
@@ -4588,6 +5430,18 @@ void handleFileWatchTimer(App& app, HWND hwnd) {
         FILETIME ft;
         GetFileTime(h, nullptr, nullptr, &ft);
         CloseHandle(h);
+        if (CompareFileTime(&ft, &app.lastFileWriteTime) != 0 && app.editMode) {
+            // An editor with nothing unsaved, Source or Live, takes the new
+            // text as the reader does, the caret where it was; Ctrl+Z
+            // takes it back (#311)
+            app.lastFileWriteTime = ft;
+            if (editorReloadFromDisk(app, hwnd) && !app.tabs.empty() && app.activeTab >= 0 &&
+                app.activeTab < (int)app.tabs.size()) {
+                signalHint(app, SIGI_FILE, std::wstring(tr(app, "toast.reloaded")) + L" \x2014 ",
+                           app.tabs[app.activeTab].title);
+            }
+            return;
+        }
         if (CompareFileTime(&ft, &app.lastFileWriteTime) != 0) {
             app.lastFileWriteTime = ft;
             // Reload file

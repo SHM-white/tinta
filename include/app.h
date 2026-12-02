@@ -17,6 +17,7 @@
 #include <memory>
 #include <vector>
 #include <unordered_map>
+#include <map>
 #include <chrono>
 #include <utility>
 #include <optional>
@@ -30,6 +31,8 @@
 #include "wordcount.h"
 
 using namespace qmd;
+
+struct EditorRowMetrics;
 
 // Timing helpers
 using Clock = std::chrono::high_resolution_clock;
@@ -51,6 +54,7 @@ inline int64_t usElapsed(Clock::time_point start) {
 #define TIMER_TOUCH_HOLD 14
 #define TIMER_TOUCH_FLING 15
 #define TIMER_EDITOR_DRAG_SCROLL 16
+#define TIMER_AUTO_SCROLL 17
 
 // Posted to continue an incomplete document layout in time-budgeted chunks
 #define WM_APP_LAYOUT_CHUNK (WM_APP + 1)
@@ -81,6 +85,10 @@ inline int64_t usElapsed(Clock::time_point start) {
 // (todo 5 wires the handler; no App state is touched here yet)
 #define WM_APP_PLANTUML_READY (WM_APP + 7)
 
+// Zotero's picker answered the rail's Cite button (zotero.h): wParam the
+// request's number, lParam a zotero::Answer* the handler deletes
+#define WM_APP_ZOTERO (WM_APP + 8)
+
 // Startup metrics
 struct StartupMetrics {
     int64_t windowInitUs = 0;
@@ -95,6 +103,26 @@ struct StartupMetrics {
 
 // Syntax highlighting token types
 enum class SyntaxTokenType { Plain, Keyword, String, Comment, Number, Function, TypeName, Operator, ControlFlow };
+
+// Diagram colours a CSS theme gives with Mermaid's theme variables, written
+// --mermaid-primary-color and so on (docs/css-themes.md). Each is the first
+// of its variables the sheet sets; a missing one keeps what Tinta derives
+// from the page for that part of a diagram
+struct DiagramColors {
+    std::optional<D2D1_COLOR_F> nodeFill;       // mainBkg, primaryColor
+    std::optional<D2D1_COLOR_F> nodeBorder;     // nodeBorder, primaryBorderColor
+    std::optional<D2D1_COLOR_F> nodeText;       // nodeTextColor, primaryTextColor: flowchart labels
+    std::optional<D2D1_COLOR_F> text;           // textColor, primaryTextColor
+    std::optional<D2D1_COLOR_F> line;           // lineColor
+    std::optional<D2D1_COLOR_F> link;           // defaultLinkColor: flowchart edges, else line
+    std::optional<D2D1_COLOR_F> secondary;      // secondaryColor: notes, activations, bands
+    std::optional<D2D1_COLOR_F> edgeLabel;      // edgeLabelBackground, secondaryColor
+    std::optional<D2D1_COLOR_F> clusterFill;    // clusterBkg, tertiaryColor
+    std::optional<D2D1_COLOR_F> clusterBorder;  // clusterBorder, tertiaryBorderColor
+    std::optional<D2D1_COLOR_F> clusterText;    // titleColor, tertiaryTextColor
+    std::optional<D2D1_COLOR_F> background;     // background
+    std::optional<D2D1_COLOR_F> series[12];     // pie1..pie12: every chart's series
+};
 
 // Theme colors
 struct D2DTheme {
@@ -127,7 +155,55 @@ struct D2DTheme {
     std::optional<D2D1_COLOR_F> headingColors[6]{};
     std::optional<D2D1_COLOR_F> highlightBackground = std::nullopt;
     std::optional<D2D1_COLOR_F> highlightText = std::nullopt;
+    // Optional colours for bold, italic and text that is both (#310);
+    // missing keeps the colour around them
+    std::optional<D2D1_COLOR_F> boldText = std::nullopt;
+    std::optional<D2D1_COLOR_F> italicText = std::nullopt;
+    std::optional<D2D1_COLOR_F> boldItalicText = std::nullopt;
+    // The selection's hue, drawn as translucent as each view's own; and
+    // the horizontal rule's colour, else blockquoteBorder
+    std::optional<D2D1_COLOR_F> selection = std::nullopt;
+    std::optional<D2D1_COLOR_F> rule = std::nullopt;
+    // A CSS theme's caret-color for the editors' caret; else the text's
+    std::optional<D2D1_COLOR_F> caret = std::nullopt;
+    // Type sizes a CSS theme sets (docs/specs/theming.md), in pixels at
+    // 100%; 0 keeps Tinta's (body 16, code 14, headings 32/26/22/18/16/14,
+    // bold, line height 1.7 times the size)
+    float bodySize = 0, codeSize = 0, lineHeight = 0;
+    float headingSize[6] = {};
+    int headingWeight[6] = {};
+    bool headingItalic[6] = {};
+    // 1: the built-in themes' design, their type sizes and rules. A theme
+    // made in Settings takes it from the theme it was made from and keeps
+    // it as design=1 in its themes.ini section, whose CSS file then starts
+    // from a built-in theme's rules; 0 is the look every section had up to
+    // 4.0.3, which a section without the key keeps
+    int design = 0;
+    // The file a CSS theme came from, for following its changes; else empty
+    const wchar_t* sourcePath = nullptr;
+    // The window around the page as a CSS theme sets it with --ui-* on
+    // :root (docs/specs/theming.md, phase 3): the tab strip and caption,
+    // the chrome's text and accent, panels, menus, popups and cards, and
+    // their edges. A missing one keeps what the page gives that part
+    std::optional<D2D1_COLOR_F> uiBackground, uiText, uiAccent, uiPanel, uiBorder;
+    DiagramColors mermaid;
 };
+
+// What a theme's type sizes are, as text: text formats are rebuilt when it
+// changes, as they are for a change of face
+inline std::string themeTypeKey(const D2DTheme& theme) {
+    std::string key = std::to_string(theme.bodySize) + "/" + std::to_string(theme.codeSize);
+    for (int i = 0; i < 6; i++) {
+        key += "/" + std::to_string(theme.headingSize[i]) + ":" + std::to_string(theme.headingWeight[i]) +
+               (theme.headingItalic[i] ? "i" : "");
+    }
+    return key;
+}
+
+// The body's line height as a multiple of the type size
+inline float themeLineHeight(const D2DTheme& theme) {
+    return theme.lineHeight > 0 ? theme.lineHeight : 1.7f;
+}
 
 inline D2D1_COLOR_F themeInlineCodeColor(const D2DTheme& theme) {
     return theme.inlineCode.value_or(theme.code);
@@ -146,6 +222,46 @@ inline D2D1_COLOR_F themeHighlightBackground(const D2DTheme& theme) {
         ? D2D1::ColorF(0.98f, 0.80f, 0.25f, 0.28f)
         : D2D1::ColorF(1.00f, 0.88f, 0.20f, 0.45f));
 }
+// The colour of bold and/or italic text, if the theme sets one. Text that
+// is both takes bolditalic=, else bold=, else italic=
+inline std::optional<D2D1_COLOR_F> themeEmphasisColor(const D2DTheme& theme, bool bold, bool italic) {
+    if (bold && italic) {
+        if (theme.boldItalicText) return theme.boldItalicText;
+        return theme.boldText ? theme.boldText : theme.italicText;
+    }
+    return bold ? theme.boldText : italic ? theme.italicText : std::nullopt;
+}
+inline D2D1_COLOR_F themeRuleColor(const D2DTheme& theme) {
+    return theme.rule.value_or(theme.blockquoteBorder);
+}
+// A view's selection fill: the theme's selection= at the view's own
+// strength, or the view's own colour
+inline D2D1_COLOR_F themeSelectionColor(const D2DTheme& theme, D2D1_COLOR_F own) {
+    if (!theme.selection) return own;
+    D2D1_COLOR_F color = *theme.selection;
+    color.a = own.a;
+    return color;
+}
+
+// The chrome's colours (--ui-*): the theme's where it sets them, else the
+// page's, so a theme without them draws its window as before. Out of line
+// (themes.cpp): the chrome calls them in a few hundred places
+D2D1_COLOR_F themeUiText(const D2DTheme& theme);
+D2D1_COLOR_F themeUiAccent(const D2DTheme& theme);
+// Strong chrome text (a panel's title, the row in use): --ui-text, else
+// the page's heading colour
+D2D1_COLOR_F themeUiHeading(const D2DTheme& theme);
+// A panel, menu, popup or card's fill: --ui-panel at the surface's own
+// opacity (its fade and translucency), else the surface's own colour
+D2D1_COLOR_F themeUiPanel(const D2DTheme& theme, D2D1_COLOR_F own);
+// Their edges and dividers: --ui-border as it is, faded in with the
+// surface, else the surface's own
+D2D1_COLOR_F themeUiBorder(const D2DTheme& theme, D2D1_COLOR_F own, float fade = 1.0f);
+// Whether a colour reads as dark, as the CSS compiler decides a page is
+bool themeColorIsDark(const D2D1_COLOR_F& c);
+// Whether the chrome's panels are dark: --ui-panel's when the theme sets
+// it, else the page's
+bool themeUiDark(const D2DTheme& theme);
 
 // Helper to create color from hex
 inline D2D1_COLOR_F hexColor(uint32_t hex, float alpha = 1.0f) {
@@ -159,13 +275,21 @@ inline D2D1_COLOR_F hexColor(uint32_t hex, float alpha = 1.0f) {
 
 // Forward declare App for dpi() helper
 struct App;
+// A sheet open in a tab (sheet_ui.h)
+struct SheetDoc;
 
 // DPI scaling helper for UI chrome elements.
 // Scales by contentScale only (not zoomFactor) so UI chrome tracks monitor DPI.
 inline float dpi(const App& app, float value);
 
-// Themes array (defined in themes.cpp)
-extern const D2DTheme THEMES[];
+// The built-in themes (themes.cpp). Each is a CSS file under
+// resources/themes, read into the theme Tinta draws with when it is first
+// asked for. THEMES[i] reads as the table they were once written in did
+const D2DTheme& builtinTheme(int index);
+struct BuiltinThemes {
+    const D2DTheme& operator[](int index) const { return builtinTheme(index); }
+};
+inline constexpr BuiltinThemes THEMES{};
 extern const int THEME_COUNT;
 
 // Dynamic theme registry (#82): the built-ins plus user themes loaded from
@@ -174,10 +298,25 @@ extern const int THEME_COUNT;
 // members stay valid. Indices: [0, THEME_COUNT) built-in, then customs.
 struct CustomTheme {
     std::wstring name, fontFamily, headingFontFamily, codeFontFamily;
+    std::wstring sourcePath;  // a CSS theme's sheet
     D2DTheme theme;
 };
 int themeCount();
 const D2DTheme& themeAt(int index);  // out-of-range clamps to theme 0
+// A theme as what a new one is made from in the theme editor: its copy,
+// without the hairline colour when that is only the design's own
+D2DTheme themeAsBase(int index);
+// Where the theme of that name (UTF-8) stands now: at `index` when it is
+// still there, else wherever it moved; -1 when no theme has the name. With
+// no name, `index` as it is
+int themeIndexNamed(const std::string& name, int index);
+// Whether a saved choice (a name, and the index it had) is certainly one of
+// the built-in themes, which startup asks before the user's themes are
+// loaded: an index past the built-in ones is a theme of the user's, and
+// that one may carry a built-in theme's name ("Midnight.css" in the themes
+// folder), so only loading the themes can tell which was meant
+bool themeChoiceIsBuiltin(const std::string& name, int index);
+std::string themeNameAt(int index);  // UTF-8; empty out of range
 
 // The face headings render with: headingfont= when the theme sets one,
 // else the theme's main font - so font= means the whole document (#155)
@@ -187,6 +326,9 @@ inline const wchar_t* themeHeadingFont(const D2DTheme& t) {
                : t.fontFamily;
 }
 void loadCustomThemes();
+// themes.ini was written by something else, a hand edit, since it was last
+// read or written here (#310)
+bool customThemesChangedOnDisk();
 // What a new themes.ini starts with: a commented example naming every
 // key, headingfont= and codefont= included (#256)
 const char* themesIniTemplate();
@@ -197,6 +339,33 @@ int saveCustomTheme(const D2DTheme& t, const std::wstring& name,
                     const std::wstring& codeFontFamily,
                     const std::wstring& headingFontFamily = L"");
 
+// CSS themes (docs/specs/theming.md): <config>\themes\*.css, registered
+// after the themes.ini ones, each named by its file. One that follows
+// Windows (color-scheme: light dark) is drawn as Windows is set
+void themesSetSystemDark(bool dark);
+bool themeFollowsSystem(int index);
+// The sheet a CSS theme came from, else empty. A themes.ini section has
+// a CSS file too (themes.cpp), written from it and followed by it; that
+// file is the theme's source only once somebody changed it by hand
+std::wstring themeSourcePath(int index);
+// Off, themes.ini sections are drawn without a sheet, as when their
+// files cannot be written. For tests of that drawing
+bool& themesIniBecomesCss();
+// Reads a CSS theme again when its file, or one it imports, changed;
+// true when it did, and the theme is to be applied again
+bool themeReloadIfChanged(int index);
+// What its sheet holds that Tinta cannot use, a line each ("Ink.css,
+// line 14: `display` has no effect..."); empty for other themes
+std::vector<std::wstring> themeProblems(int index);
+// The sheet as CSS, its imports inlined, for the HTML export; else empty
+std::string themeSheetCss(int index);
+// The sheet itself, which layout asks for each element's style
+// (page_style.h); null for themes that are not CSS
+namespace css { struct Sheet; }
+std::shared_ptr<const css::Sheet> themeSheet(int index);
+namespace page { struct State; }
+struct InspectorCard;
+
 // Persistent settings
 enum class SidePanel { None, Contents, Browser };
 // The side panels' scrolling lists (#287): the Contents outline, the file
@@ -204,7 +373,11 @@ enum class SidePanel { None, Contents, Browser };
 enum class PanelList { None, Contents, Browser, Search };
 // What a finger drives (#286): the page (the reader or the docked
 // preview), the editor's text, or a side panel's list
-enum class TouchTarget { None, Document, Editor, List };
+enum class TouchTarget { None, Document, Editor, List, Sheet, Help };
+
+// The view a Markdown file opens in (#322): the reading view, or the
+// editor on the page (Live) or on its source
+enum OpenMode { OPEN_READING = 0, OPEN_LIVE = 1, OPEN_SOURCE = 2 };
 
 struct Settings {
     int themeIndex = 5;          // Default to Midnight
@@ -214,6 +387,9 @@ struct Settings {
     int windowWidth = 1024;
     int windowHeight = 768;
     bool windowMaximized = false;
+    // The title bar's pin, kept from the last time it was pressed: a window
+    // opens on top when it was left so (#312)
+    bool alwaysOnTop = false;
     bool hasAskedFileAssociation = false;
     bool editorShowPreview = true;
     bool editorWordWrap = false;
@@ -225,6 +401,10 @@ struct Settings {
     bool followSystemTheme = false;
     int lightThemeIndex = 0;   // Paper
     int darkThemeIndex = 5;    // Midnight
+    // The three themes by name as well (UTF-8): the list changes when a
+    // theme is added or taken away, and a place in it then means another
+    // theme. Empty in a settings.ini written before names were kept
+    std::string themeName, lightThemeName, darkThemeName;
     // Search results panel (#246): other open tabs and sibling markdown
     // files join the current document's matches
     bool folderSearchEnabled = true;
@@ -238,9 +418,14 @@ struct Settings {
     // Bottom-right info and success messages (#273); warnings, errors and
     // messages that ask something always show
     bool showNotifications = true;
+    // Whether a launch brings the last session's tabs back (#323). Off,
+    // only the pinned ones are kept and come back
+    bool reopenTabs = true;
     // Last session's open tabs, restored on the next plain launch
     std::vector<std::string> sessionTabs;
     int sessionActive = 0;
+    // Which of them were pinned, first in the row again (#312)
+    std::vector<std::string> sessionPinned;
     // Reading positions: most-recent-first, capped (#77). zoom = 0 means
     // "no per-document zoom": the document keeps the current zoom.
     struct ReadingPosition { std::string path; float scrollY; float zoom = 0.0f; };
@@ -256,6 +441,16 @@ struct Settings {
     // Separator line under level 1 and 2 headings (#154): off renders
     // the heading text alone
     bool headingRules = true;
+    // Long lines in code blocks wrap at the block's edge (#324): off, the
+    // block grows as wide as its longest line and the page scrolls sideways
+    bool wrapCode = true;
+    bool middleClickScroll = true;  // a middle click scrolls the view towards the pointer (#331)
+    // Folding sections in the reading view (#316): the arrows beside
+    // headings, and whether documents open with every section folded
+    bool foldSections = true;
+    bool foldOnOpen = false;
+    // The view a Markdown file opens in (#322), an OpenMode
+    int openMode = 0;
     // Table of contents panel side: false = right (default), true = left
     bool tocOnLeft = false;
     // Pinned side panels (#156): a pinned panel stops dismissing on
@@ -282,6 +477,11 @@ struct Settings {
     // Editor markdown assists (list continuation, Tab indent, Ctrl+B/I)
     // master switch
     bool editorAssists = true;
+    // Markdown in the source editor in colour (#268, source_style.h)
+    bool editorHighlight = true;
+    // Live: the page typed in where it reads, instead of the source beside
+    // its preview (docs/live-editor.md)
+    bool editorLive = false;
     // Word and character count beside the editor's Read button (#240)
     bool showWordCount = true;
     // Closing a window with unsaved edits skips the dialog and leaves them
@@ -295,10 +495,23 @@ struct Settings {
     std::string pandocPath;
     // User-chosen PlantUML tool: plantuml.exe or plantuml.jar ("" = PATH)
     std::string plantumlPath;
+    // A math face to set equations in, for one with a MATH table such as
+    // Latin Modern Math (#314); "" or one not installed: Cambria Math
+    std::string mathFont;
+    // A face a document's Chinese, Japanese and Korean letters fall back
+    // to before Tinta's own (#314); "": Microsoft YaHei UI and the others
+    std::string cjkFont;
+    // An installed face for the interface's own text: tabs, menus, panels,
+    // Settings and the start page (#343); "": Segoe UI
+    std::string uiFont;
 };
 
 // Application state
 struct App {
+    struct SkipDefaultTheme {};
+    App() = default;
+    explicit App(SkipDefaultTheme) : theme{} {}
+
     // Win32
     HWND hwnd = nullptr;
     int width = 1024;
@@ -313,6 +526,14 @@ struct App {
     // The warm-up thread flips this and the target is recreated on
     // WM_APP_GPU_READY, after the first frame is already on screen.
     bool useHardwareRT = false;
+    // The colour last given to the window's border (applyWindowChrome)
+    COLORREF windowBorder = 0;
+    // The monitor the target's text is smoothed for, and that monitor's
+    // gamma, contrast and subpixel order (followMonitorText, d2d_init.h)
+    HMONITOR textMonitor = nullptr;
+    float textGamma = 0.0f;
+    float textContrast = 0.0f;
+    int textPixelGeometry = -1;
 
     // Cached dashed stroke for mermaid edges (factory object: created once,
     // survives render-target recreation)
@@ -339,8 +560,23 @@ struct App {
     ID2D1SolidColorBrush* brush = nullptr;
     ID2D1DeviceContext* deviceContext = nullptr;  // For color emoji rendering
 
-    // WIC (Windows Imaging Component) for image loading
+    // WIC (Windows Imaging Component) for image loading (initialized lazily)
+    bool comInitialized = false;
     IWICImagingFactory* wicFactory = nullptr;
+    // Cached system font collection (avoids repeated GetSystemFontCollection calls)
+    IDWriteFontCollection* systemFontCollection = nullptr;
+    // When true during startup, updateOverlayFormats builds only folderBrowserFormat
+    // eagerly and defers the remaining overlay/editor formats to ensureSecondaryFormats().
+    bool deferSecondaryFormats = false;
+    // Cached start-page text formats (released in releaseOverlayFormats)
+    struct StartPageFormatEntry {
+        float sizeDip = 0.0f;
+        DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL;
+        bool wrap = false;
+        bool ellipsis = false;
+        IDWriteTextFormat* format = nullptr;
+    };
+    std::vector<StartPageFormatEntry> startPageFormats;
 
     // Image cache
     struct ImageEntry {
@@ -352,15 +588,27 @@ struct App {
         bool blocked = false;  // on another computer's share, left unopened
         size_t bytes = 0;      // estimated decoded bitmap memory
         unsigned long long lastUsed = 0;
+        unsigned pass = 0;     // the layout pass that last asked for it; 0 for none
     };
     std::unordered_map<std::string, ImageEntry> imageCache;
     size_t imageCacheBytes = 0;
     unsigned long long imageCacheUseClock = 0;
+    // The layout pass in progress and the last one finished, by number. An
+    // image either of them asked for is one the page shows: it stays in the
+    // cache whatever the budget. A document with more images than the cache
+    // holds had each one put out by the next, on every pass: its files
+    // decoded again at every resize, its downloads fetched again without end
+    unsigned imagePass = 0, imagePassShown = 0;
+    bool imagePassActive = false;
     static constexpr size_t IMAGE_CACHE_BUDGET = 64ull * 1024ull * 1024ull;
     static constexpr size_t IMAGE_CACHE_MAX_ENTRIES = 256;
 
     void touchImageCacheEntry(ImageEntry& entry) {
         entry.lastUsed = ++imageCacheUseClock;
+        if (imagePassActive) entry.pass = imagePass;
+    }
+    bool imageOnPage(const ImageEntry& entry) const {
+        return entry.pass != 0 && (entry.pass == imagePassShown || (imagePassActive && entry.pass == imagePass));
     }
 
     void storeImageCacheEntry(const std::string& key, ImageEntry entry) {
@@ -385,6 +633,7 @@ struct App {
             auto victim = imageCache.end();
             for (auto candidate = imageCache.begin(); candidate != imageCache.end(); ++candidate) {
                 if (candidate->first == key || candidate->second.pending) continue;
+                if (imageOnPage(candidate->second)) continue;
                 if (victim == imageCache.end() ||
                     candidate->second.lastUsed < victim->second.lastUsed) {
                     victim = candidate;
@@ -402,6 +651,7 @@ struct App {
         // Copies, measurement rollback and relayout all release via RAII.
         Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
         D2D1_RECT_F destRect{};
+        float opacity = 1.0f;  // a CSS theme's img { opacity }
     };
     std::vector<LayoutBitmap> layoutBitmaps;
 
@@ -451,6 +701,12 @@ struct App {
     // compares with these, not with app.theme: saving the theme in use from
     // the theme editor rewrites the strings app.theme points into (#265)
     std::wstring formatsFontFamily, formatsCodeFontFamily, formatsHeadingFontFamily;
+    std::string formatsTypeKey;  // and the type sizes (themeTypeKey)
+    std::wstring themeProblemsShown;  // the CSS theme's problems last reported
+    // The active document's bibliographies and style file as last seen
+    // (docs/specs/scholar.md): a change formats its citations again
+    std::map<std::wstring, FILETIME> scholarFileTimes;
+    int themeProblemsIndex = -1;      // and the theme they were for
 
     // Overlay text formats (cached)
     IDWriteTextFormat* searchTextFormat = nullptr;
@@ -467,6 +723,18 @@ struct App {
     // OpenType typography
     IDWriteTypography* bodyTypography = nullptr;
     IDWriteTypography* codeTypography = nullptr;
+    // A CSS theme's styles as layout reads them, element by element, with
+    // the text formats made for them (page_style.h)
+    std::shared_ptr<page::State> pageState;
+    // The CSS inspector's card (inspector.h)
+    std::shared_ptr<InspectorCard> inspector;
+    // A folder's own sheet (docs/specs/theming.md): the tinta.css styling
+    // the document, empty when none does; the documents it is turned off
+    // for, by path; and the page's background when a sheet sets the body's
+    std::wstring folderSheetPath;
+    FILETIME folderSheetTime{};  // as the file timer last saw it
+    std::vector<std::string> folderSheetOff;
+    std::optional<D2D1_COLOR_F> pageBackground;
 
     // Folder browser text format
     IDWriteTextFormat* folderBrowserFormat = nullptr;
@@ -519,6 +787,10 @@ struct App {
     float themeChooserAnimation = 0.0f;  // 0 to 1 for fade in
     std::vector<std::pair<D2D1_RECT_F, int>> themeChooserHits;
     D2D1_RECT_F themeChooserPanel{};
+    // More themes than the dialog has room for scroll in it (the wheel)
+    float themeChooserScroll = 0.0f;
+    float themeChooserScrollMax = 0.0f;
+    D2D1_RECT_F themeChooserViewport{};
     int themeChooserPreviewBase = -1;
 
     // --- Tabbed interface (Win11 Notepad-style tabs in the title bar) ---
@@ -534,6 +806,12 @@ struct App {
         bool fileMissing = false;  // deleted/renamed on disk (red-grey dot)
         std::optional<std::string> viewerSource;
         FILETIME lastWrite{};      // for external-change conflicts (dirty tabs)
+        // Pinned (#312): first in the row, narrow, spared by Close others
+        // and the left and right sweeps, and back with the session
+        bool pinned = false;
+        // Not shown yet since it was opened: its first showing puts it in
+        // the view Markdown files open in (#322)
+        bool openModePending = false;
         std::wstring editorText;   // parked edit buffer (editMode only)
         bool editorBom = false;    // its file starts with a byte order mark
         float editorScrollY = 0.0f;
@@ -546,6 +824,11 @@ struct App {
     // Ctrl+G's go-to-line prompt (#276): open, and the digits typed so far
     bool gotoLineOpen = false;
     std::wstring gotoLineInput;
+    // The rail's Cite button (docs/citations.md): the request Zotero's
+    // picker is answering, while it is, and the tab (its id) that asked
+    unsigned citeRequest = 0;
+    bool citeWaiting = false;
+    int citeTab = -1;
     // The wheel over the tab strip steps through tabs (#272): notches of a
     // high-resolution wheel or touchpad add up here, and a pause resets
     float tabWheelAccum = 0.0f;
@@ -575,8 +858,8 @@ struct App {
         D2D1_RECT_F labelRect{};  // room the title had (zero: none drawn)
     };
     std::vector<TabHit> tabHits;       // refreshed by renderTabStrip
-    // Pin button in the title bar: keeps this window above every other
-    // (per-window, not persisted)
+    // Pin button in the title bar: keeps this window above every other,
+    // and is remembered for the next window when pressed (#312)
     bool alwaysOnTop = false;
 
     // Update-available chip (bottom right): non-blocking, once per
@@ -623,22 +906,56 @@ struct App {
     int tabMenuHover = -1;
     float tabMenuX = 0.0f;
     float tabMenuY = 0.0f;
+    float tabMenuW = 0.0f;          // measured as it opens: the widest label
+                                    // with its shortcut, in any language
     float tabMenuAnimation = 0.0f;
     // Bulk close (others / left / right) survives the per-tab
     // unsaved-changes dialogs by re-finding the kept tab by id
     int tabBulkCloseMode = 0;       // 0 none, 1 others, 2 left, 3 right
     int tabBulkKeepId = 0;
     int tabIdCounter = 0;           // DocTab.id source
+    // Closed tabs for Ctrl+Shift+T, newest last: where each stood and,
+    // closed in the editor, its buffer. The tabs one sweep closes share a
+    // group and reopen together. Memory only: nothing goes to disk
+    struct ClosedTab {
+        std::string path;           // empty: an untitled note
+        std::string after;          // the file to its left, if any: it goes back beside it
+        int index = 0;
+        int group = 0;
+        bool pinned = false;
+        bool editMode = false;
+        bool editorDirty = false;
+        std::wstring editorText;
+        bool editorBom = false;
+        float editorScrollY = 0.0f;
+        size_t editorCursor = 0;
+        bool wordWrap = true;
+        FILETIME lastWrite{};
+    };
+    std::vector<ClosedTab> closedTabs;
+    int closedTabGroups = 0;        // the last group number handed out
+    int tabBulkCloseGroup = 0;      // the group of the sweep under way
+    // The buffer "Don't save" threw away, for the tab close it answered:
+    // reopened, the text comes back unsaved (tab id 0: nothing kept)
+    ClosedTab discardedEdit;
+    int discardedEditTabId = 0;
     // Drag-out satellites keep the tab row even with a single tab
     bool forceTabStrip = false;
     // Quick-note empty state: "Open a file" button in the preview pane of
     // an untitled, still-empty buffer (rect refreshed by its renderer)
     D2D1_RECT_F quickNoteButtonRect = {};
     bool quickNoteButtonHover = false;
+    D2D1_RECT_F quickNoteSheetRect = {};  // New sheet, beside Open a file
+    bool quickNoteSheetHover = false;
     // Editor pane scrollbar dragging (#121)
     bool editorScrollbarDragging = false;
     float editorScrollbarDragStartY = 0.0f;
     float editorScrollbarDragStartScroll = 0.0f;
+    // The bar along the editor's foot while unwrapped lines run past the
+    // pane (#314), dragged as the side one is
+    bool editorScrollbarHDragging = false;
+    float editorScrollbarHDragStartX = 0.0f;
+    float editorScrollbarHDragStartScroll = 0.0f;
     // The selection dragged to move it, or with Ctrl to copy it (#289):
     // armed by a press on the selection, a drag once the pointer passes
     // the system's drag distance
@@ -672,6 +989,13 @@ struct App {
     int startPageHover = 0;  // hit id under the mouse, 0 = none
     std::vector<std::pair<D2D1_RECT_F, int>> startPageHits;  // rebuilt each paint
     ID2D1Bitmap* startPageIconBitmap = nullptr;  // hero icon (device bitmap)
+
+    // Sheets (sheet_ui.h): each sheet file opened this session, by its
+    // lowercased path, keeps its camera, selection, undo and card drawings
+    // across tab switches
+    std::unordered_map<std::string, std::shared_ptr<SheetDoc>> sheetDocs;
+    // Counts render target recreations: bitmaps made for an older target are redrawn
+    unsigned renderTargetGeneration = 0;
 
     // Folder browser overlay
     bool showFolderBrowser = false;
@@ -719,6 +1043,8 @@ struct App {
     bool helpScrollbarDragging = false;
     float helpScrollbarDragStartY = 0;
     float helpScrollbarDragStartScroll = 0;
+    // Where the shortcut list's rows were drawn (set in render)
+    std::vector<D2D1_RECT_F> helpRows;
 
     // Settings overlay (Ctrl+,): section rail + rows of toggles/chips.
     // Hit rects are stored during render (print-preview pattern); each
@@ -727,9 +1053,54 @@ struct App {
     float settingsAnimation = 0.0f;
     int settingsSection = 0;  // 0 General, 1 Appearance, 2 Editor
     std::vector<std::pair<D2D1_RECT_F, int>> settingsHits;
+    // A page taller than the dialog's room scrolls in it (the wheel)
+    float settingsScroll = 0.0f;
+    float settingsScrollMax = 0.0f;
+    D2D1_RECT_F settingsViewport{};
+    // Where the page's parts were drawn: each row with its label's and its
+    // control's place, the groups' cards and labels (set in render)
+    struct SettingsRowBox {
+        int group = 0;
+        D2D1_RECT_F row{}, text{}, control{};
+        bool stacked = false;       // the control went under the label
+        bool titleTrimmed = false;  // the label did not fit and ends in an ellipsis
+        bool hintTrimmed = false;   // nor did the line under it
+    };
+    std::vector<SettingsRowBox> settingsRows;
+    std::vector<D2D1_RECT_F> settingsCards;
+    std::vector<D2D1_RECT_F> settingsGroupLabels;
     int readingWidthPct = 100;  // mirrors Settings (#82); 100 = full width
     int zenWidthPct = 60;
     bool headingRules = true;   // mirrors Settings (#154)
+    bool wrapCode = true;       // mirrors Settings (#324)
+    bool middleClickScroll = true;  // mirrors Settings (#331)
+    // Folding sections (#316), mirroring Settings: the arrows beside
+    // headings, and documents opening with every section folded
+    bool foldSections = true;
+    bool foldOnOpen = false;
+    // This document's folds (folding.h): every heading folded when foldAll,
+    // but the ones in foldToggled, which flip it. Kept for each file left
+    // this session.
+    bool foldAll = false;
+    std::vector<std::string> foldToggled;
+    struct FoldState {
+        bool all = false;
+        std::vector<std::string> toggled;
+    };
+    std::unordered_map<std::string, FoldState> foldStates;
+    // Laid out with the page: the arrow of each heading that has a section
+    // to fold, and the page's top-level blocks a folded one hides
+    struct FoldArrow {
+        D2D1_RECT_F arrow{};  // the arrow's box, left of the heading
+        D2D1_RECT_F line{};   // the heading's first line, from the arrow on
+        size_t heading = 0;   // into headings
+        size_t block = 0;     // the heading's index among root's children
+        size_t endBlock = 0;  // the first block after its section
+        bool folded = false;
+    };
+    std::vector<FoldArrow> foldArrows;
+    int hoveredFold = -1;     // the heading line under the mouse
+    int layoutFoldArrow = -1; // while laying out: the folded arrow skipping blocks
     int settingsDragSlider = 0;         // SET_SLIDER_* while dragging, else 0
     D2D1_RECT_F settingsSliderTrack[2]{};  // 0 window, 1 fullscreen (set in render)
 
@@ -750,7 +1121,9 @@ struct App {
     bool themeEditorHeadingsOpen = false;
     float themeEditorColorScroll = 0.0f;
     D2D1_RECT_F themeEditorColorListRect{};
-    std::vector<std::wstring> systemFontFamilies;  // enumerated on first open
+    std::vector<std::wstring> systemFontFamilies;  // enumerated on first open; the name a theme keeps
+    std::vector<std::wstring> systemFontLabels;    // each family's name in the interface's language (#332)
+    int systemFontLanguage = -1;                   // the language the labels were read in
     std::vector<std::pair<D2D1_RECT_F, int>> themeEditorHits;
     D2D1_RECT_F themeEditorFontListRect{};  // for wheel routing (set in render)
 
@@ -826,6 +1199,11 @@ struct App {
     D2D1_RECT_F linkPeekAnchorDoc{};        // hovered link rect (doc coords)
     D2D1_RECT_F linkPeekPanel{};            // placed panel (screen coords)
     int annotEditorIndex = -1;    // -1 = creating a new annotation
+    // The note the editor is open on, by what it says: its place in the
+    // text is found again when it is written, as the text may have changed
+    std::string annotEditorQuote, annotEditorNote;
+    int annotEditorOrdinal = 0;   // which of the notes that say the same, in the text's order
+    size_t annotPendingSource = 0;  // the text a new note's place was found in, hashed
     std::wstring annotEditorText;
     size_t annotEditorCaret = 0;
     size_t annotPendingInsert = (size_t)-1;  // source offset for the new comment line
@@ -858,6 +1236,13 @@ struct App {
     };
     bool showPrintPreview = false;
     PrintSavedView printSaved;
+    // Whether the active document is in the editor, and whether it holds
+    // edits not saved. The print preview lays the page out with the editor
+    // put aside, editMode off until it closes: asked by editMode alone, a
+    // document being previewed has nothing to lose, and closing the window
+    // over it lost the edits without a word
+    bool editingNow() const { return showPrintPreview ? printSaved.editMode : editMode; }
+    bool unsavedNow() const { return editingNow() && editorDirty; }
     // Laying out for paper: the page margins frame the text, so the screen's
     // side padding, title-strip offset and reading column stay out (#257)
     bool printLayout = false;
@@ -876,6 +1261,38 @@ struct App {
     D2D1_RECT_F printPreviewPaperBtn[4]{};
     D2D1_RECT_F printPreviewOrientBtn[2]{};   // 0 portrait, 1 landscape
     D2D1_RECT_F printPreviewMarginBtn[3]{};   // PRINT_MARGINS_MM presets
+    // Paper export (docs/specs/scholar.md, phase 3). The preview's choices
+    // for one document, -1 following its front matter; a margin chip
+    // clicked overrides the front matter's geometry
+    struct PrintChoices {
+        std::string file;
+        int columns = -1, pageNumbers = -1, runningHeads = -1;
+        bool ownMargin = false;
+    };
+    PrintChoices printChoices;
+    // What the open preview prints with: two columns, page numbers,
+    // running heads (PrintOption order), and the heads' words
+    bool printOptionOn[3] = {};
+    D2D1_RECT_F printPreviewOptionBtn[3]{};
+    std::wstring printHeadLeft, printHeadRight;
+    float printPreviewMarginMm = 19.05f;      // the margin it prints with
+
+    // Where the laid-out document lands on paper: a page's stretch in one
+    // column, each column's in two, the title block above them
+    struct PrintFrame {
+        int page = 0;
+        float yStart = 0, yEnd = 0;  // document Y
+        float x = 0, y = 0;          // where yStart lands on the page
+        D2D1_RECT_F clip{};          // the stretch's box on the page; empty draws unclipped
+    };
+    std::vector<PrintFrame> printPreviewFrames;
+    // Set while print lays a paper out: its front matter lays out as a
+    // title block (paper.h) across `width`, and says where it ended
+    struct PaperPrint {
+        bool titleBlock = false;
+        float width = 0;
+        float titleBottom = 0;
+    } paperPrint;
 
     // Blocks wider than the printable area (mermaid diagrams, wide tables)
     // are shrunk uniformly to fit the margins when printing; each band is a
@@ -914,10 +1331,15 @@ struct App {
         UINT32 pointer = 0;
         std::vector<UINT32> extra;
         bool multi = false;  // another finger came down
+        bool braking = false;  // this press caught its target's fling
         TouchTarget target = TouchTarget::None;
         PanelList list = PanelList::None;
         POINT start{}, last{};
-        int axis = 0;  // while panning: 1 vertical, 2 horizontal
+        size_t editorWordStart = 0, editorWordEnd = 0;
+        int contextTab = -1;
+        std::string contextFile;
+        bool contextEdit = false;
+        int axis = 0;  // while panning: 1 vertical, 2 horizontal, 3 both (a sheet)
         float originX = 0, originY = 0;
         struct Sample { double ms; float x, y; };
         std::vector<Sample> samples;  // recent positions, for a flick's speed
@@ -933,7 +1355,23 @@ struct App {
         double flingMs = 0;
         int flingTab = -1;
         std::string flingFile;
+        bool flingEdit = false;
     } touch;
+    // Middle-click autoscroll (#331, autoscroll.h)
+    struct AutoScroll {
+        bool active = false;
+        bool held = false;     // the middle button that began it is still down
+        bool dragged = false;  // and has left the mark: letting go ends it
+        TouchTarget target = TouchTarget::None;
+        bool across = false;   // a page wider than its view goes sideways too
+        POINT origin{}, pointer{};
+        float x = 0, y = 0;    // where the view has got to, fractions kept
+        double ms = 0;         // the last step's time
+        int tab = -1;
+        std::string file;
+        bool edit = false;
+        UINT swallowUp = 0;    // the release of the click that ended it
+    } autoScroll;
     float tocAnimation = 0.0f;  // 0 to 1 slide-in from the chosen side
     // A clicked heading stays the active row even when the scroll cannot
     // reach it (short documents); any real scroll hands back to the spy
@@ -944,6 +1382,9 @@ struct App {
         int level;       // 1-6
         float y;         // document Y coordinate
         std::string id;  // GitHub-style slug for anchor links
+        // In a folded section (#316): the folded heading's index, whose y
+        // this one takes; -1 when laid out
+        int hiddenUnder = -1;
     };
     std::vector<HeadingInfo> headings;
     std::unordered_map<std::string, int> headingSlugCounts;
@@ -987,7 +1428,13 @@ struct App {
     struct LinkRect {
         D2D1_RECT_F bounds;
         std::string url;
+        std::string anchor;  // the span's own anchor: cite-N, xref-N, a footnote mark's
     };
+    // Scholar's hover cards (docs/specs/scholar.md): each reference's text by
+    // its anchor (ref-key) and each figure's or table's caption by its id;
+    // and the keys each citation (cite-N) cites
+    std::unordered_map<std::string, std::wstring> referenceCards;
+    std::unordered_map<std::string, std::string> citationKeys;
     std::vector<LinkRect> linkRects;
     std::string hoveredLink;
 
@@ -1049,6 +1496,9 @@ struct App {
     std::vector<unsigned> fitBlocks;
     unsigned layoutTableSeq = 0;
     unsigned layoutDiagramSeq = 0;
+    // Above 0 while a table cell is laid out only to be measured and taken
+    // back: its text is not given to the selection's lines (#318)
+    int layoutMeasuring = 0;
 
     // Text bounds - tracked for cursor changes and selection (document coordinates)
     struct TextRect {
@@ -1092,6 +1542,9 @@ struct App {
     bool browserFocusPath = false;
     // Plain file launches join this window as tabs (settings toggle)
     bool openInTabs = true;
+    // Settings > General > Reopen tabs from last time (#323). Kept when
+    // toggled; the launch and the close read settings.ini's own value
+    bool reopenTabs = true;
     bool keepDeletedTabs = false;
     bool showNotifications = true;  // settings toggle (#273), see signals.h
     int folderSearchGeneration = 0;
@@ -1177,10 +1630,18 @@ struct App {
         size_t docStart = 0;
         size_t docLength = 0;
         bool selectable = false;
+        // #340: the layout is a twin that DirectWrite has not shaped since
+        // (render.h, restTextLayouts); or one that cannot have a twin
+        bool rested = false;
+        bool pinned = false;
     };
     struct LayoutRect {
         D2D1_RECT_F rect{};
         D2D1_COLOR_F color{};
+        // A CSS theme's box (page_style.h): rounded corners and an edge
+        float radius = 0.0f;
+        D2D1_COLOR_F stroke{};
+        float strokeWidth = 0.0f;
     };
     struct LayoutLine {
         D2D1_POINT_2F p1{};
@@ -1247,6 +1708,13 @@ struct App {
     float layoutIndent = 0.0f;
     float layoutMaxWidth = 0.0f;
     size_t layoutTimeUs = 0;      // total layout time for the current cycle
+    // #340: how many shaped text layouts a document keeps before the ones
+    // far from the window are rested, and how many runs there were when
+    // layout last looked. About 19 KB a layout in the body face: 80 MB
+    size_t textLayoutBudget = 4096;
+    size_t textRunsAtLastRest = 0;
+    // Active intra-block continuation state for huge code blocks / tables
+    std::shared_ptr<void> pendingLayoutBlock;
 
     // Plain-text .md reference existence per resolved path (#127); cleared
     // with the layout so reload and file changes re-check the disk
@@ -1258,6 +1726,15 @@ struct App {
         float renderedY;
     };
     std::vector<ScrollAnchor> scrollAnchors;
+    // Every top-level block the layout placed, in order: its first source
+    // offset (SIZE_MAX when it has no text) and the stretch of the page it
+    // takes, its spacing included. Live finds its blocks on the page here.
+    struct BlockSpan {
+        size_t sourceOffset;
+        float top, bottom;
+    };
+    std::vector<BlockSpan> blockSpans;
+    unsigned layoutSerial = 0;  // counts layouts begun
     std::vector<size_t> editorLineByteOffsets;  // UTF-8 byte offset per editor line
 
     size_t searchMatchCursor = 0;
@@ -1323,6 +1800,15 @@ struct App {
     };
     SearchField searchFields[2];
     int searchSelectingField = -1;
+    // The word the bar was closed with and the match it was on, for F3
+    // with the bar closed (#335)
+    struct SearchMemory {
+        std::wstring query;
+        bool hasPos = false;
+        size_t pos = 0;     // the match's start in the text searched
+        bool edit = false;  // found in the editor's text, not the page's
+        std::string file;
+    } searchLast;
 
     // File watching (auto-reload)
     FILETIME lastFileWriteTime = {};
@@ -1353,6 +1839,9 @@ struct App {
     std::chrono::steady_clock::time_point lastEscTime;
     bool escPressedOnce = false;
     bool confirmExitPending = false;  // Unsaved-changes dialog is showing
+    // It asks about the file changed on disk under unsaved edits: Reload
+    // or Keep mine, instead of Save and exit or Discard (#311)
+    bool confirmExitExternal = false;
     // Dialog open time: keys arriving within the grace window are ignored
     // so ESC-smashing lands on a visible, stable dialog
     std::chrono::steady_clock::time_point confirmExitOpenedAt;
@@ -1362,6 +1851,7 @@ struct App {
     // create its target and start typing
     bool createRefPending = false;
     std::string createRefPath;  // resolved absolute target
+    bool createRefOpens = false;  // the dialog asks whether to open createRefPath, a link's target
     std::vector<std::pair<D2D1_RECT_F, int>> createRefHits;  // rebuilt each paint
     // WM_CHARs arriving in this window are dropped so the keystroke that
     // resolved the dialog cannot type into the editor it just opened
@@ -1383,6 +1873,15 @@ struct App {
     plantuml::Tool plantumlTool;
     std::wstring plantumlUserPath;
     bool plantumlChecked = false;
+
+    // Equations: settings.ini's math face, and the numbers the document's
+    // \tag gives its \label names, gathered as the layout starts (#314)
+    std::wstring mathFont;
+    std::map<std::wstring, std::wstring> mathLabels;
+    // settings.ini's face for a document's CJK letters, read at start (#314)
+    std::wstring cjkFont;
+    // settings.ini's face for the interface, read at start (#343)
+    std::wstring uiFont;
     // Async render queue (created lazily by plantumlEnsureQueue) and the
     // per-process work root under %TEMP%; unique_ptr keeps App.h the only
     // owner and joins the worker before exit via WM_DESTROY
@@ -1397,10 +1896,14 @@ struct App {
     // Unified editor (design t11): one raw buffer, live render beside it;
     // the left tool rail slides in with edit mode carrying the controls
     bool editorAssists = true;
+    bool editorHighlight = true;     // #268
     bool showWordCount = true;       // #240
     bool closeKeepsDrafts = false;   // #252
     fm::Settings frontmatter;
     float editRailAnim = 0.0f;       // rail slide-in 0..1
+    // Whether the last frame painted showed the rail: edit mode slides it
+    // in only after a frame without it (#317)
+    bool editRailShown = false;
     int editRailHover = 0;           // hit id under the mouse, 0 = none
     std::vector<std::pair<D2D1_RECT_F, int>> editRailHits;  // rebuilt each paint
 
@@ -1426,11 +1929,27 @@ struct App {
     // editorText, so the caret never sits before it, and saves write it back.
     bool editorBom = false;
     std::vector<size_t> editorLineStarts;
+    // Counts every change to the source's text: what is worked out from it
+    // (the highlighting's line kinds) knows when to work it out again
+    unsigned long long editorTextRevision = 0;
     float editorScrollX = 0.0f;  // horizontal scroll, non-wrap mode only (#77)
+    // The widest line in columns, a wide (CJK) letter two, for the
+    // horizontal scrollbar's reach (#314)
+    size_t editorWidestColumns = 0;
 
     // Editor view options (persisted)
     bool editorShowPreview = true;
     bool editorWordWrap = false;
+    // Live (docs/live-editor.md): the page typed in where it reads; the
+    // rail's Source | Live pill slides its knob over editorLiveAnim
+    bool editorLive = false;
+    float editorLiveAnim = 0.0f;
+    // A plain-text, Mermaid or PlantUML file is its own source: no Live
+    bool editorRawDocument = false;
+    // The view a Markdown file opens in (#322), an OpenMode; held, a file
+    // opens in the reading view whatever it says
+    int openMode = 0;
+    bool openModeHeld = false;
 
     // Soft-wrap metrics: cumulative visual rows before each logical line
     // (editorRowStarts.size() == lines + 1). Only maintained while
@@ -1438,6 +1957,8 @@ struct App {
     std::vector<size_t> editorRowStarts;
     size_t editorTotalRows = 0;
     float editorRowMetricsWidth = -1.0f;  // wrap width the metrics were built for
+    // Source wrapping retains row counts for unchanged lines across edits.
+    std::shared_ptr<EditorRowMetrics> editorRowMetrics;
 
     // Editor cursor & selection
     size_t editorCursorPos = 0;
@@ -1447,6 +1968,10 @@ struct App {
     int editorDesiredCol = -1;
     float editorDesiredX = -1.0f;  // desired caret x for Up/Down in wrap mode
     bool editorSelecting = false;
+    // What a double- or triple-click took, which a drag after it keeps
+    // while it grows by words (2) or lines (3); 1 for a plain click (#313)
+    int editorSelectUnit = 1;
+    size_t editorUnitFrom = 0, editorUnitTo = 0;
     size_t editorSelStart = 0;
     size_t editorSelEnd = 0;
     bool editorHasSelection = false;
@@ -1486,6 +2011,7 @@ struct App {
     };
     std::vector<EditorSearchMatch> editorSearchMatches;
     int editorSearchCurrentIndex = 0;
+    unsigned long long editorSearchRevision = 0;  // the editorTextRevision the matches were found in
 
     // Editor find & replace (#121): Ctrl+H adds a replace row to search
     bool searchReplaceMode = false;
@@ -1545,6 +2071,10 @@ struct App {
         }
         layoutTextRuns.clear();
         layoutRects.clear();
+        blockSpans.clear();
+        pendingLayoutBlock.reset();
+        textRunsAtLastRest = 0;
+        ++layoutSerial;
         frontmatterOverflow.clear();
         layoutLines.clear();
         layoutShapes.clear();
@@ -1565,7 +2095,10 @@ struct App {
         docListItems.clear();
         headings.clear();
         headingSlugCounts.clear();
+        foldArrows.clear();
         footnoteAnchors.clear();
+        referenceCards.clear();
+        citationKeys.clear();
         htmlAnchors.clear();
         fileRefCache.clear();
         for (auto& a : annotations) {
@@ -1591,12 +2124,17 @@ struct App {
             if (fmt.code) { fmt.code->Release(); fmt.code = nullptr; }
         }
         themePreviewFormats.clear();
+        for (auto& entry : startPageFormats) {
+            if (entry.format) { entry.format->Release(); entry.format = nullptr; }
+        }
+        startPageFormats.clear();
     }
 
     void releaseImageCache() {
         imageCache.clear();
         imageCacheBytes = 0;
         imageCacheUseClock = 0;
+        imagePassShown = 0;
         if (titleIconBitmap) {
             titleIconBitmap->Release();
             titleIconBitmap = nullptr;
@@ -1620,6 +2158,7 @@ struct App {
         releaseOverlayFormats();
         releaseImageCache();
         if (wicFactory) { wicFactory->Release(); wicFactory = nullptr; }
+        if (systemFontCollection) { systemFontCollection->Release(); systemFontCollection = nullptr; }
         if (brush) { brush->Release(); brush = nullptr; }
         if (dashedStrokeStyle) { dashedStrokeStyle->Release(); dashedStrokeStyle = nullptr; }
         if (deviceContext) { deviceContext->Release(); deviceContext = nullptr; }
@@ -1665,8 +2204,13 @@ inline float editSeamWidth(const App& app) {
     return dpi(app, 16.0f);
 }
 
+// Live (docs/live-editor.md): the page is typed in where it reads
+inline bool editorLiveOn(const App& app) {
+    return app.editMode && app.editorLive && !app.editorReadingPreview && !app.editorRawDocument;
+}
+
 inline float editorPaneWidth(const App& app) {
-    if (app.editorReadingPreview) return 0;
+    if (app.editorReadingPreview || editorLiveOn(app)) return 0;
     return app.editorShowPreview
         ? app.width * app.editorSplitRatio - editSeamWidth(app) * 0.5f
         : static_cast<float>(app.width);
@@ -1753,6 +2297,9 @@ inline float documentViewportX(const App& app) {
         }
         return x;
     }
+    // Live: the page beside the rail, at the rail's full width so sliding
+    // it in does not lay the page out again
+    if (editorLiveOn(app)) return dpi(app, 48.0f);
     // Preview hidden: zero-width viewport at the right edge — document
     // rendering flows through unchanged and clips to nothing
     if (!app.editorShowPreview) {
@@ -1762,7 +2309,7 @@ inline float documentViewportX(const App& app) {
 }
 
 inline bool editorPreviewVisible(const App& app) {
-    return app.editMode && (app.editorShowPreview || app.editorReadingPreview);
+    return app.editMode && (app.editorShowPreview || app.editorReadingPreview || editorLiveOn(app));
 }
 
 // The split editor is up: the source with the preview docked beside it,
@@ -1772,7 +2319,7 @@ inline bool editorPreviewVisible(const App& app) {
 // chrome (#242). The seam and the pane chrome ask this; document
 // rendering keeps asking editorPreviewVisible, which is true in both.
 inline bool editSplitPreview(const App& app) {
-    return app.editMode && app.editorShowPreview && !app.editorReadingPreview;
+    return app.editMode && app.editorShowPreview && !app.editorReadingPreview && !editorLiveOn(app);
 }
 
 // The Read / Edit pill floats over the bottom-left corner in edit mode

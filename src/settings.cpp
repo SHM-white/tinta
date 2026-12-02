@@ -6,8 +6,12 @@
 #include <shlobj.h>
 #include <shellapi.h>
 #include <appmodel.h>
+#include <cctype>
+#include <charconv>
+#include <cmath>
 #include <fstream>
 #include <string>
+#include <string_view>
 
 static int settingsLanguageIndex(const Settings& settings) {
     if (settings.language != "auto") {
@@ -26,6 +30,20 @@ std::wstring getSettingsPath() {
     return dir + L"\\settings.ini";
 }
 
+// settings.ini has the view by its name, for a hand that edits it; a
+// name it does not know is the reading view
+const char* openModeName(int mode) {
+    return mode == OPEN_LIVE ? "live" : mode == OPEN_SOURCE ? "source" : "reading";
+}
+
+int openModeByName(const std::string& name) {
+    std::string lower;
+    for (char c : name) {
+        if (c != ' ' && c != '\t' && c != '\r') lower += (char)tolower((unsigned char)c);
+    }
+    return lower == "live" ? OPEN_LIVE : lower == "source" ? OPEN_SOURCE : OPEN_READING;
+}
+
 void saveSettings(const Settings& settings) {
     std::wstring path = getSettingsPath();
     if (path.empty()) return;
@@ -35,17 +53,21 @@ void saveSettings(const Settings& settings) {
 
     file << "[Settings]\n";
     file << "themeIndex=" << settings.themeIndex << "\n";
+    if (!settings.themeName.empty()) file << "themeName=" << settings.themeName << "\n";
     file << "zoomFactor=" << settings.zoomFactor << "\n";
     file << "windowX=" << settings.windowX << "\n";
     file << "windowY=" << settings.windowY << "\n";
     file << "windowWidth=" << settings.windowWidth << "\n";
     file << "windowHeight=" << settings.windowHeight << "\n";
     file << "windowMaximized=" << (settings.windowMaximized ? 1 : 0) << "\n";
+    file << "alwaysOnTop=" << (settings.alwaysOnTop ? 1 : 0) << "\n";
     file << "hasAskedFileAssociation=" << (settings.hasAskedFileAssociation ? 1 : 0) << "\n";
     file << "editorShowPreview=" << (settings.editorShowPreview ? 1 : 0) << "\n";
     file << "editorWordWrap=" << (settings.editorWordWrap ? 1 : 0) << "\n";
     file << "editHintsShown=" << settings.editHintsShown << "\n";
     file << "editorAssists=" << (settings.editorAssists ? 1 : 0) << "\n";
+    file << "editorHighlight=" << (settings.editorHighlight ? 1 : 0) << "\n";
+    file << "editorLive=" << (settings.editorLive ? 1 : 0) << "\n";
     file << "showWordCount=" << (settings.showWordCount ? 1 : 0) << "\n";
     file << "closeKeepsDrafts=" << (settings.closeKeepsDrafts ? 1 : 0) << "\n";
     file << "printMarginMm=" << settings.printMarginMm << "\n";
@@ -55,18 +77,35 @@ void saveSettings(const Settings& settings) {
     if (!settings.plantumlPath.empty()) {
         file << "plantumlPath=" << settings.plantumlPath << "\n";
     }
+    if (!settings.mathFont.empty()) {
+        file << "mathFont=" << settings.mathFont << "\n";
+    }
+    if (!settings.cjkFont.empty()) {
+        file << "cjkFont=" << settings.cjkFont << "\n";
+    }
+    if (!settings.uiFont.empty()) {
+        file << "uiFont=" << settings.uiFont << "\n";
+    }
     file << "followSystemTheme=" << (settings.followSystemTheme ? 1 : 0) << "\n";
     file << "lightThemeIndex=" << settings.lightThemeIndex << "\n";
     file << "darkThemeIndex=" << settings.darkThemeIndex << "\n";
+    if (!settings.lightThemeName.empty()) file << "lightThemeName=" << settings.lightThemeName << "\n";
+    if (!settings.darkThemeName.empty()) file << "darkThemeName=" << settings.darkThemeName << "\n";
     file << "folderSearchEnabled=" << (settings.folderSearchEnabled ? 1 : 0) << "\n";
     file << "tabSearchEnabled=" << (settings.tabSearchEnabled ? 1 : 0) << "\n";
     file << "browserFocusPath=" << (settings.browserFocusPath ? 1 : 0) << "\n";
     file << "openInTabs=" << (settings.openInTabs ? 1 : 0) << "\n";
+    file << "reopenTabs=" << (settings.reopenTabs ? 1 : 0) << "\n";
     file << "keepDeletedTabs=" << (settings.keepDeletedTabs ? 1 : 0) << "\n";
     file << "showNotifications=" << (settings.showNotifications ? 1 : 0) << "\n";
     file << "readingWidthPct=" << settings.readingWidthPct << "\n";
     file << "zenWidthPct=" << settings.zenWidthPct << "\n";
     file << "headingRules=" << (settings.headingRules ? 1 : 0) << "\n";
+    file << "wrapCode=" << (settings.wrapCode ? 1 : 0) << "\n";
+    file << "middleClickScroll=" << (settings.middleClickScroll ? 1 : 0) << "\n";
+    file << "foldSections=" << (settings.foldSections ? 1 : 0) << "\n";
+    file << "foldOnOpen=" << (settings.foldOnOpen ? 1 : 0) << "\n";
+    file << "openMode=" << openModeName(settings.openMode) << "\n";
     file << "tocOnLeft=" << (settings.tocOnLeft ? 1 : 0) << "\n";
     file << "tocPinned=" << (settings.tocPinned ? 1 : 0) << "\n";
     file << "browserPinned=" << (settings.browserPinned ? 1 : 0) << "\n";
@@ -105,6 +144,9 @@ void saveSettings(const Settings& settings) {
         file << "sessionActive=" << settings.sessionActive << "\n";
         for (const auto& tabPath : settings.sessionTabs) {
             file << "tab=" << tabPath << "\n";
+        }
+        for (const auto& tabPath : settings.sessionPinned) {
+            file << "pinnedTab=" << tabPath << "\n";
         }
     }
 
@@ -155,11 +197,14 @@ void persistReadingPosition(const std::string& path, float scrollY,
     saveSettings(settings);
 }
 
-// The editor assists toggle persists immediately so fresh windows pick
-// it up without waiting for this one's exit save
+// The editor assists toggle and the Source | Live pill persist
+// immediately so fresh windows pick them up without waiting for this
+// one's exit save
 void persistEditorMode(const App& app) {
     Settings settings = loadSettings();
     settings.editorAssists = app.editorAssists;
+    settings.editorHighlight = app.editorHighlight;
+    settings.editorLive = app.editorLive;
     saveSettings(settings);
 }
 
@@ -170,6 +215,14 @@ void persistEditorMode(const App& app) {
 void persistWordCount(const App& app) {
     Settings settings = loadSettings();
     settings.showWordCount = app.showWordCount;
+    saveSettings(settings);
+}
+
+// The view Markdown files open in (#322) is kept when picked, as
+// openInTabs is: the next window started reads it from the file
+void persistOpenMode(const App& app) {
+    Settings settings = loadSettings();
+    settings.openMode = app.openMode;
     saveSettings(settings);
 }
 
@@ -205,15 +258,19 @@ void persistOpenInTabs(const App& app) {
     saveSettings(settings);
 }
 
-// A theme change persists immediately: windows spawned afterwards
-// (quick notes, drag-outs) read settings.ini at startup and would
-// otherwise come up in the look from the previous session
-void persistThemeChoice(const App& app) {
+// "Reopen tabs from last time" (#323) is kept when toggled, as openInTabs
+// is: the window that closes and the next one started both read the file
+void persistReopenTabs(const App& app) {
     Settings settings = loadSettings();
-    settings.themeIndex = app.currentThemeIndex;
-    settings.followSystemTheme = app.followSystemTheme;
-    settings.lightThemeIndex = app.lightThemeIndex;
-    settings.darkThemeIndex = app.darkThemeIndex;
+    settings.reopenTabs = app.reopenTabs;
+    saveSettings(settings);
+}
+
+// The title bar's pin is kept when pressed, as openInTabs is, so the next
+// window opens on top or not as this one was left (#312)
+void persistAlwaysOnTop(const App& app) {
+    Settings settings = loadSettings();
+    settings.alwaysOnTop = app.alwaysOnTop;
     saveSettings(settings);
 }
 
@@ -259,24 +316,120 @@ float findReadingZoom(const Settings& settings, const std::string& path) {
     return 0.0f;
 }
 
+namespace {
+
+// Read settings.ini in a single Win32 ReadFile call into a stack buffer
+// (falling back to heap only for unusually large files).
+std::string_view readSettingsFileFast(const std::wstring& path,
+                                      char* stackBuf, size_t stackCap,
+                                      std::string& heapBuf) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+                           nullptr);
+    if (h == INVALID_HANDLE_VALUE) return {};
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 8LL * 1024 * 1024) {
+        CloseHandle(h);
+        return {};
+    }
+    const size_t total = static_cast<size_t>(sz.QuadPart);
+    char* dst = stackBuf;
+    if (total > stackCap) {
+        heapBuf.resize(total);
+        dst = heapBuf.data();
+    }
+    size_t got = 0;
+    while (got < total) {
+        DWORD chunk = 0;
+        const DWORD want = static_cast<DWORD>(std::min<size_t>(total - got, 1u << 20));
+        if (!ReadFile(h, dst + got, want, &chunk, nullptr) || chunk == 0) break;
+        got += chunk;
+    }
+    CloseHandle(h);
+    return std::string_view(dst, got);
+}
+
+bool parseIntPrefix(std::string_view sv, int& out) {
+    // Match std::stoi leading-whitespace + prefix tolerance
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+    auto res = std::from_chars(sv.data(), sv.data() + sv.size(), out);
+    return res.ec == std::errc{};
+}
+
+bool parseIntExact(std::string_view sv, int& out) {
+    auto res = std::from_chars(sv.data(), sv.data() + sv.size(), out);
+    return res.ec == std::errc{} && res.ptr == sv.data() + sv.size();
+}
+
+bool parseFloatPrefix(std::string_view sv, float& out) {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+    auto res = std::from_chars(sv.data(), sv.data() + sv.size(), out);
+    return res.ec == std::errc{};
+}
+
+bool parseFloatExact(std::string_view sv, float& out) {
+    auto res = std::from_chars(sv.data(), sv.data() + sv.size(), out);
+    return res.ec == std::errc{} && res.ptr == sv.data() + sv.size();
+}
+
+bool parseUllPrefix(std::string_view sv, unsigned long long& out) {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+    auto res = std::from_chars(sv.data(), sv.data() + sv.size(), out);
+    return res.ec == std::errc{};
+}
+
+}  // namespace
+
+bool fastReadOpenInTabs() {
+    std::wstring path = getSettingsPath();
+    if (path.empty()) return true;
+    char stackBuf[16384];
+    std::string heapBuf;
+    std::string_view data = readSettingsFileFast(path, stackBuf, sizeof(stackBuf), heapBuf);
+    if (data.empty()) return true;
+    // The last line that sets it stands, as it does for loadSettings()
+    bool openInTabs = true;
+    size_t pos = 0;
+    while (pos < data.size()) {
+        size_t nl = data.find('\n', pos);
+        std::string_view line = (nl == std::string_view::npos)
+            ? data.substr(pos) : data.substr(pos, nl - pos);
+        pos = (nl == std::string_view::npos) ? data.size() : nl + 1;
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        if (line.size() >= 11 && line.compare(0, 11, "openInTabs=") == 0) {
+            openInTabs = line.substr(11) == "1";
+        }
+    }
+    return openInTabs;
+}
+
 Settings loadSettings() {
     Settings settings;
     std::wstring path = getSettingsPath();
     if (path.empty()) return settings;
 
-    std::ifstream file(path);
-    if (!file) return settings;
+    char stackBuf[16384];
+    std::string heapBuf;
+    std::string_view data = readSettingsFileFast(path, stackBuf, sizeof(stackBuf), heapBuf);
+    if (data.empty()) return settings;
 
     bool sawKeyProfile = false, sawFrontmatterRules = false;
-    std::string line;
-    while (std::getline(file, line)) {
+    size_t pos = 0;
+    while (pos < data.size()) {
+        size_t nl = data.find('\n', pos);
+        std::string_view line = (nl == std::string_view::npos)
+            ? data.substr(pos) : data.substr(pos, nl - pos);
+        pos = (nl == std::string_view::npos) ? data.size() : nl + 1;
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
         if (line.empty() || line[0] == '[' || line[0] == ';') continue;
 
         size_t eq = line.find('=');
-        if (eq == std::string::npos) continue;
+        if (eq == std::string_view::npos) continue;
 
-        std::string key = line.substr(0, eq);
-        std::string value = line.substr(eq + 1);
+        std::string_view key = line.substr(0, eq);
+        std::string_view value = line.substr(eq + 1);
 
         if (key == "frontmatterShown") {
             settings.frontmatter.shown = value == "1";
@@ -284,35 +437,53 @@ Settings loadSettings() {
             settings.frontmatter.showOther = value == "1";
         } else if (key == "frontmatterRule") {
             fm::Rule rule;
-            if (fm::decodeRule(value, rule)) {
+            if (fm::decodeRule(std::string(value), rule)) {
                 if (!sawFrontmatterRules) { settings.frontmatter.rules.clear(); sawFrontmatterRules = true; }
                 if (!fm::find(settings.frontmatter, rule.key) && settings.frontmatter.rules.size() < 256)
                     settings.frontmatter.rules.push_back(std::move(rule));
             }
         } else if (key == "themeIndex") {
-            int idx = std::stoi(value);
-            if (idx >= 0) settings.themeIndex = idx;  // clamped at apply via themeCount()
+            int idx = 0;
+            if (parseIntPrefix(value, idx) && idx >= 0) settings.themeIndex = idx;
+        } else if (key == "themeName") {
+            settings.themeName.assign(value.data(), value.size());
+        } else if (key == "lightThemeName") {
+            settings.lightThemeName.assign(value.data(), value.size());
+        } else if (key == "darkThemeName") {
+            settings.darkThemeName.assign(value.data(), value.size());
         } else if (key == "zoomFactor") {
-            float z = std::stof(value);
-            if (z >= 0.5f && z <= 3.0f) settings.zoomFactor = z;
+            float z = 0.0f;
+            if (parseFloatPrefix(value, z) && z >= 0.5f && z <= 3.0f) settings.zoomFactor = z;
         } else if (key == "windowX") {
-            settings.windowX = std::stoi(value);
+            int v = 0;
+            if (parseIntPrefix(value, v)) settings.windowX = v;
         } else if (key == "windowY") {
-            settings.windowY = std::stoi(value);
+            int v = 0;
+            if (parseIntPrefix(value, v)) settings.windowY = v;
         } else if (key == "windowWidth") {
-            int w = std::stoi(value);
-            if (w >= 200) settings.windowWidth = w;
+            int w = 0;
+            if (parseIntPrefix(value, w) && w >= 200) settings.windowWidth = w;
         } else if (key == "windowHeight") {
-            int h = std::stoi(value);
-            if (h >= 200) settings.windowHeight = h;
+            int h = 0;
+            if (parseIntPrefix(value, h) && h >= 200) settings.windowHeight = h;
         } else if (key == "readingWidthPct") {
-            int w = std::stoi(value);
-            if (w >= 30 && w <= 100) settings.readingWidthPct = w;
+            int w = 0;
+            if (parseIntPrefix(value, w) && w >= 30 && w <= 100) settings.readingWidthPct = w;
         } else if (key == "zenWidthPct") {
-            int w = std::stoi(value);
-            if (w >= 30 && w <= 100) settings.zenWidthPct = w;
+            int w = 0;
+            if (parseIntPrefix(value, w) && w >= 30 && w <= 100) settings.zenWidthPct = w;
         } else if (key == "headingRules") {
             settings.headingRules = (value == "1");
+        } else if (key == "wrapCode") {
+            settings.wrapCode = (value != "0");
+        } else if (key == "middleClickScroll") {
+            settings.middleClickScroll = (value != "0");
+        } else if (key == "foldSections") {
+            settings.foldSections = (value == "1");
+        } else if (key == "foldOnOpen") {
+            settings.foldOnOpen = (value == "1");
+        } else if (key == "openMode") {
+            settings.openMode = openModeByName(std::string(value));
         } else if (key == "tocOnLeft") {
             settings.tocOnLeft = (value == "1");
         } else if (key == "tocPinned") {
@@ -320,27 +491,26 @@ Settings loadSettings() {
         } else if (key == "browserPinned") {
             settings.browserPinned = (value == "1");
         } else if (key == "tocWidth" || key == "browserWidth") {
-            try {
-                size_t consumed = 0;
-                const float width = std::stof(value, &consumed);
-                if (consumed == value.size() && std::isfinite(width) &&
-                    width >= (key == "tocWidth" ? 180.0f : 200.0f) && width <= 4000.0f) {
-                    if (key == "tocWidth") settings.tocWidth = width;
-                    else settings.browserWidth = width;
-                }
-            } catch (const std::exception&) { /* Keep the default for malformed widths. */ }
+            float width = 0.0f;
+            if (parseFloatExact(value, width) && std::isfinite(width) &&
+                width >= (key == "tocWidth" ? 180.0f : 200.0f) && width <= 4000.0f) {
+                if (key == "tocWidth") settings.tocWidth = width;
+                else settings.browserWidth = width;
+            }
         } else if (key == "language") {
-            if (!value.empty()) settings.language = value;  // "auto" or an id
+            if (!value.empty()) settings.language.assign(value.data(), value.size());
         } else if (key == "keyProfile") {
-            if (value == "custom" || keyProfileIndexById(value) >= 0) {
-                settings.keyProfile = value;
+            std::string valStr(value);
+            if (valStr == "custom" || keyProfileIndexById(valStr) >= 0) {
+                settings.keyProfile = std::move(valStr);
                 sawKeyProfile = true;
             }
         } else if (key == "languageIndex") {
-            // Legacy numeric form from the first i18n build
-            int idx = std::stoi(value);
-            const char* ids[] = {"en", "zh", "ja", "ko"};
-            settings.language = (idx >= 0 && idx < 4) ? ids[idx] : "auto";
+            int idx = 0;
+            if (parseIntPrefix(value, idx)) {
+                const char* ids[] = {"en", "zh", "ja", "ko"};
+                settings.language = (idx >= 0 && idx < 4) ? ids[idx] : "auto";
+            }
         } else if (key == "folderSearchEnabled") {
             settings.folderSearchEnabled = (value == "1");
         } else if (key == "tabSearchEnabled") {
@@ -349,6 +519,8 @@ Settings loadSettings() {
             settings.browserFocusPath = (value == "1");
         } else if (key == "openInTabs") {
             settings.openInTabs = (value == "1");
+        } else if (key == "reopenTabs") {
+            settings.reopenTabs = (value != "0");
         } else if (key == "keepDeletedTabs") {
             settings.keepDeletedTabs = (value == "1");
         } else if (key == "showNotifications") {
@@ -356,19 +528,21 @@ Settings loadSettings() {
         } else if (key == "checkUpdates") {
             settings.checkUpdates = (value == "1");
         } else if (key == "lastUpdateCheck") {
-            settings.lastUpdateCheck = value;
+            settings.lastUpdateCheck.assign(value.data(), value.size());
         } else if (key == "dismissedUpdate") {
-            settings.dismissedUpdate = value;
+            settings.dismissedUpdate.assign(value.data(), value.size());
         } else if (key == "followSystemTheme") {
             settings.followSystemTheme = (value == "1");
         } else if (key == "lightThemeIndex") {
-            int idx = std::stoi(value);
-            if (idx >= 0) settings.lightThemeIndex = idx;
+            int idx = 0;
+            if (parseIntPrefix(value, idx) && idx >= 0) settings.lightThemeIndex = idx;
         } else if (key == "darkThemeIndex") {
-            int idx = std::stoi(value);
-            if (idx >= 0) settings.darkThemeIndex = idx;
+            int idx = 0;
+            if (parseIntPrefix(value, idx) && idx >= 0) settings.darkThemeIndex = idx;
         } else if (key == "windowMaximized") {
             settings.windowMaximized = (value == "1");
+        } else if (key == "alwaysOnTop") {
+            settings.alwaysOnTop = (value == "1");
         } else if (key == "hasAskedFileAssociation") {
             settings.hasAskedFileAssociation = (value == "1");
         } else if (key == "editorShowPreview") {
@@ -376,73 +550,77 @@ Settings loadSettings() {
         } else if (key == "editorWordWrap") {
             settings.editorWordWrap = (value == "1");
         } else if (key == "editHintsShown") {
-            // New-user hint sessions (#245); a malformed count starts over
-            try {
-                size_t consumed = 0;
-                const int shown = std::stoi(value, &consumed);
-                if (consumed == value.size() && shown >= 0) settings.editHintsShown = shown;
-            } catch (const std::exception&) { /* Keep the default. */ }
+            int shown = 0;
+            if (parseIntExact(value, shown) && shown >= 0) settings.editHintsShown = shown;
         } else if (key == "editorAssists") {
             settings.editorAssists = (value == "1");
+        } else if (key == "editorHighlight") {
+            settings.editorHighlight = (value == "1");
+        } else if (key == "editorLive") {
+            settings.editorLive = (value == "1");
         } else if (key == "showWordCount") {
             settings.showWordCount = (value == "1");
         } else if (key == "closeKeepsDrafts") {
             settings.closeKeepsDrafts = (value == "1");
         } else if (key == "printMarginMm") {
-            // Any margin from 5 to 50 mm; the preview offers three (#257)
-            try {
-                size_t consumed = 0;
-                const float mm = std::stof(value, &consumed);
-                if (consumed == value.size() && std::isfinite(mm) && mm >= 5.0f && mm <= 50.0f)
-                    settings.printMarginMm = mm;
-            } catch (const std::exception&) { /* Keep the default for a malformed margin. */ }
+            float mm = 0.0f;
+            if (parseFloatExact(value, mm) && std::isfinite(mm) && mm >= 5.0f && mm <= 50.0f)
+                settings.printMarginMm = mm;
         } else if (key == "pandocPath") {
-            settings.pandocPath = value;
+            settings.pandocPath.assign(value.data(), value.size());
         } else if (key == "plantumlPath") {
-            settings.plantumlPath = value;
+            settings.plantumlPath.assign(value.data(), value.size());
+        } else if (key == "mathFont") {
+            settings.mathFont.assign(value.data(), value.size());
+        } else if (key == "cjkFont") {
+            settings.cjkFont.assign(value.data(), value.size());
+        } else if (key == "uiFont") {
+            settings.uiFont.assign(value.data(), value.size());
         } else if (key == "sessionActive") {
-            int idx = std::stoi(value);
-            if (idx >= 0) settings.sessionActive = idx;
+            int idx = 0;
+            if (parseIntPrefix(value, idx) && idx >= 0) settings.sessionActive = idx;
         } else if (key == "tab") {
             if (!value.empty() && settings.sessionTabs.size() < 64) {
-                settings.sessionTabs.push_back(value);
+                settings.sessionTabs.emplace_back(value);
+            }
+        } else if (key == "pinnedTab") {
+            if (!value.empty() && settings.sessionPinned.size() < 64) {
+                settings.sessionPinned.emplace_back(value);
             }
         } else if (key == "recent") {
             // when(FILETIME)|path, most recent first
             size_t sep = value.find('|');
-            if (sep != std::string::npos && sep + 1 < value.size() &&
+            if (sep != std::string_view::npos && sep + 1 < value.size() &&
                 settings.recentFiles.size() < 10) {
-                try {
-                    unsigned long long when =
-                        std::stoull(value.substr(0, sep));
-                    std::string recentPath = value.substr(sep + 1);
-                    if (!recentPath.empty()) {
-                        settings.recentFiles.push_back({when, recentPath});
-                    }
-                } catch (...) {}
+                unsigned long long when = 0;
+                std::string_view recentPath = value.substr(sep + 1);
+                if (parseUllPrefix(value.substr(0, sep), when) && !recentPath.empty()) {
+                    settings.recentFiles.push_back({when, std::string(recentPath)});
+                }
             }
         } else if (key == "pos") {
             // New format: scrollY|zoom|path; legacy: scrollY|path
             size_t sep = value.find('|');
-            if (sep != std::string::npos && sep + 1 < value.size()) {
-                try {
-                    float y = std::stof(value.substr(0, sep));
+            if (sep != std::string_view::npos && sep + 1 < value.size()) {
+                float y = 0.0f;
+                if (parseFloatPrefix(value.substr(0, sep), y)) {
                     float zoom = 0.0f;
-                    std::string documentPath = value.substr(sep + 1);
+                    std::string_view documentPath = value.substr(sep + 1);
                     size_t sep2 = documentPath.find('|');
-                    if (sep2 != std::string::npos && sep2 + 1 < documentPath.size()) {
-                        zoom = std::stof(documentPath.substr(0, sep2));
-                        documentPath = documentPath.substr(sep2 + 1);
+                    if (sep2 != std::string_view::npos && sep2 + 1 < documentPath.size()) {
+                        if (parseFloatPrefix(documentPath.substr(0, sep2), zoom)) {
+                            documentPath = documentPath.substr(sep2 + 1);
+                        }
                     }
                     if (y >= 0.0f && !documentPath.empty()) {
-                        settings.readingPositions.push_back({documentPath, y, zoom});
+                        settings.readingPositions.push_back({std::string(documentPath), y, zoom});
                     }
-                } catch (...) {}
+                }
             }
         } else {
             for (int i = 0; i < KEY_ACTION_COUNT; i++) {
                 if (key == KEY_ACTIONS[i].name) {
-                    settings.keyOverrides.push_back({key, value});
+                    settings.keyOverrides.emplace_back(std::string(key), std::string(value));
                     break;
                 }
             }
